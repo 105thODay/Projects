@@ -10,6 +10,7 @@
 #include <queue>
 #include <random>
 #include <set>
+#include <unordered_map>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -416,6 +417,9 @@ private:
    bool Hears(const Frame& aFrame, int aRecipient) const;
    void RadioRelay(const Frame& aFrame, int aKind);
    bool WideInput(int64_t aInputId) const;
+   struct LinkSpell { bool mBad = false; bool mStarted = false; SimTime mUntil = 0; };
+   std::unordered_map<size_t, LinkSpell> mLinkSpell; // Rev 9: burst-loss state of each directed link
+   bool LinkBad(int aSender, int aRecipient, SimTime aTime);
    std::vector<char> mMoverHeard;                    // Rev 8: new-cell members whose summary the mover has heard since it began to listen
    bool              mMoveSwitched = false;
    bool OtherCell(const Node& aNode, int aOwner) const;
@@ -509,6 +513,7 @@ private:
    bool                                                       mWifiBeaconPending = false;
    long                                                       mWifiBeaconCount = 0;
    std::mt19937_64                                            mRngWifi;
+   std::mt19937_64                                            mRngBurst{ 0x5EEDB0057ULL };   // Rev 9: reseeded in the constructor body
    std::FILE*                                                 mCorpus = nullptr;   // Rust port stage 0 capture
    long                                                       mCorpusCount[MessageKind::cCOUNT] = {};
    TraceWriter                                                mTrace;

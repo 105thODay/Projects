@@ -29,7 +29,12 @@ fn main() {
     }
     println!("snapshot barrier, payload B, by retained items (owners 0 to 63, 4-digit sequences, one item in five a tombstone):");
     for items in [50usize, 100, 125, 150, 175, 200, 250, 400] {
-        let all: Vec<ItemId> = (0..items).map(|i| ItemId { owner: (i % 64) as _, sequence: 1000 + i as i64 }).collect();
+        let all: Vec<ItemId> = (0..items)
+            .map(|i| ItemId {
+                owner: (i % 64) as _,
+                sequence: 1000 + i as i64,
+            })
+            .collect();
         let split = items - items / 5;
         let barrier = Draft::Barrier(Barrier {
             session: 0x8902_5cc1,

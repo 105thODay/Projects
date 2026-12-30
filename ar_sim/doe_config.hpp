@@ -115,6 +115,10 @@ struct DoeConfig
    int64_t mLossDirection         = 0;               // 0 both ways; 1 only from node 0; 2 only toward node 0
    int64_t mCorrelatedLoss        = 0;               // common fan-out: one loss draw covers all recipients
    int64_t mEraseCopies           = 0;               // Q1/Q2: erase urgent copy indices below this
+   int64_t mRepairPreempt         = 0;               // Rev 9: 1 = requested repair outranks the catch-up lane (N-06)
+   int64_t mRepairHoldBits        = 8336;            // Rev 9: with repairPreempt, room the catch-up lane leaves for two repaired events
+   int64_t mBlockUs               = 0;               // Rev 9: a blockage of this length in place of whole periods
+   int64_t mLossBurstUs           = 0;               // Rev 9: loss comes in bursts of this mean length on each link, at the same mean rate
    int64_t mBlockPeriods          = 0;               // C0: block the origin for this many opportunity periods from each event's first copy
    int64_t mBlackoutUs            = 0;               // S0: every link down for this long ...
    int64_t mBlackoutEveryS        = 10;              // ... once per this many seconds

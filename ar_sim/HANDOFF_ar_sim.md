@@ -1,6 +1,6 @@
 # HANDOFF — Networked AR Renderer Networking Simulator (`ar_sim`)
 
-_Rev 9, 2026-12-30: eight follow-on studies on the MANET channel (player limits, a relay hop, copy spacing, retained-state sizing, session-wide inputs, cell size, channel reuse, a hearing-driven change of cell) and a proposed 64-participant configuration: eight multicast groups of 8 with every input session-wide, repair once to the session group, summaries at 5 Hz, the session tier at 3 Hz and a change of cell on hearing; one group of 64 is the alternative (section 3g)._
+_Rev 9, 2026-12-30: eight follow-on studies on the MANET channel (player limits, a relay hop, copy spacing, retained-state sizing, session-wide inputs, cell size, channel reuse, a hearing-driven change of cell) and the 64-participant configuration, decided on 30 December 2026: eight multicast groups of 8 with every input session-wide, repair once to the session group, summaries at 5 Hz, the session tier at 3 Hz and a change of cell on hearing; one group of 64 is the alternative (section 3g)._
 _Rev 8, 2026-12-30: 64 participants as eight multicast cells of 8; a MANET radio as a black-box channel built from the StreamCaster MINI 5200 data sheet, now the operating channel; a session tier that reaches every participant; a mid-match change of cell; the ICD's section 10 and the margin tests rerun on the MANET channel (section 3f). The access-point concept was retired on 30 December 2026._
 _Rev 7, 2026-11-13: the ideal medium again, with TAK Protocol v1 (lean) as the wire format for every run; the matrix, the human-input search, the 16-participant battery and the player-count limits rerun that way (section 3e)._
 _Rev 6: encoded-wire CoT in the simulator, serverless anchor sharing over the peer positioning function, an 802.11 access-point channel with contention and DTIM buffering, and the player-count limits rerun on it (section 3d)._
@@ -99,7 +99,9 @@ instant per cell), `channel=manet` (with `phyBps manetLatencyUs manetTail`), `se
 Rev 9 knobs, all off by default: `copyGap2 copyGap3` (send opportunities between copies), `farNode=1` (participant 0
 reaches the others only through participant 1's radio), `widePct` (share of inputs owed to every participant),
 `repairCommon` (1 = a session-wide input is repaired once to the session group; 2 = every input, once to its group),
-and `moveHear=1` (the change of cell switches on hearing, not on a timer).
+and `moveHear=1` (the change of cell switches on hearing, not on a timer). Also `lossBurstUs` (loss in bursts at
+the same mean), `blockUs` (a blockage by length), and `repairPreempt repairHoldBits` (requested repair outranks
+the catch-up lane).
 
 ## 2. VERIFIED BASELINE — regression anchors
 
@@ -829,8 +831,8 @@ Eight follow-on studies on the MANET channel model (A35, A38), then the changes 
 ledger put together. All runs use the November operating point with `channel=manet`,
 radio latency 0 to 14 ms unless a row says otherwise. Result tables: `limits_manet.md`,
 `multihop_manet.md`, `spacing_manet.md`, `wide_manet.md`, `cellsize_manet.md`,
-`reuse_manet.md`, `movehear_manet.md`, `free_items_manet.md`, `proposed64_manet.md`; each has
-its script in `tools/`.
+`reuse_manet.md`, `movehear_manet.md`, `free_items_manet.md`, `proposed64_manet.md`,
+`burst_manet.md`, `repair_priority_manet.md`; each has its script in `tools/`.
 
 ### Player-count limits (`limits_manet.md`; ladder 8 to 192, two 30 s seeds)
 
@@ -926,8 +928,8 @@ its script in `tools/`.
 | B2: as B, summaries 3 Hz | 90 / 90 / 101 ms (63 of 181,440 late) | 84 / 242 ms | 0.81 s | 26 % |
 | B3: as B, session 3 Hz | 89 / 90 / 99 ms | 81 / 358 ms | 0.58 s | 26 % |
 
-81. **Eight groups of 8 with the four no-cost changes (B3) is the proposed 64-participant
-    configuration.** Every input is session-wide; a session-wide input is repaired once to
+81. **Eight groups of 8 with the four no-cost changes (B3) is the 64-participant
+    configuration (Decided, 30 December 2026).** Every input is session-wide; a session-wide input is repaired once to
     the session group; summaries run at 5 Hz and the session tier at 3 Hz; a change of cell
     switches on hearing (finding 79). Worst input to effect is 89 ms in normal play, 90 ms
     for per-cell strings and 99 ms with all 64 firing at once; position age is 81 ms in the
@@ -982,6 +984,43 @@ hearing at 15 s; every input session-wide, then half of them.
     always equal. It is needed only when some inputs stay inside the cell. With half the
     inputs cell-only the same six tests pass (none late in the bounded tests; 0.10 % at 10 %
     loss), each receiver keeping both counts for each owner.
+
+### Work done after the configuration was decided
+
+89. **A change of cell during a lockstep string holds.** With the move begun as both cells
+    fire 7-pull strings (`moveAtS=12`, twelve 30 s seeds), the mover's 10,584 obligations are
+    all on time under two erasures (worst 90 ms); 1 is late at 3 % loss and 8 at 10 % loss,
+    the population's rate. The switch takes 0.28 to 1.35 s (median 0.41 s).
+90. **Three copies do not protect against loss that comes in bursts** (`burst_manet.md`;
+    `lossBurstUs`; 8 participants). At a 3 % mean, independent loss leaves every input on
+    time; bursts of 5, 11, 22, 50 and 250 ms mean length leave 0.16, 0.47, 1.4, 2.0 and 2.6 %
+    late. At 10 % the same bursts leave 0.5, 1.5, 3.8, 6.4 and 9.1 % late. Once a burst
+    outlasts the 22 ms the copies span, the late share approaches the loss rate itself. The
+    ideal channel reads the same.
+91. **Where the blockage claim ends** (`burst_manet.md`; `blockUs`). On the ideal channel a
+    blockage from the first copy is survived through 16.7 ms, is 5 % late at 22.2 ms, and is
+    lost at 25 ms and beyond. On the MANET model the latency smears the edge: 1.2 % late at
+    11.1 ms, 20 % at 16.7 ms, 48 % at 22.2 ms, 69 % at 25 ms and 98 % at 33.3 ms.
+92. **Repair once to the group removes the catch-up penalty; priority alone does not**
+    (`repair_priority_manet.md`; `repairPreempt`; ICD N-06). At 8 participants, 5 Hz
+    summaries, recovery while a catch-up runs is 1.44 s after a blackout and 3.03 s after a
+    partition with repair to each asker; 0.86 s and 2.22 s when requested repair outranks
+    the catch-up lane; 0.42 s and 0.43 s with repair once to the group, the same as steady
+    play. Priority costs the catch-up lane about 2 of its 24 kbit/s and adds nothing once
+    repair goes once to the group. At 64 participants in eight groups the same holds: 0.67 s
+    steady and 0.69 s during a catch-up, against 14.9 s and unrecovered inputs with repair
+    to each asker.
+93. **The Rust port carries the decided configuration's routing.** `cot_codec` reads and
+    writes the two-number summary; the differential fuzzer against the C++ reference passes
+    300,000 iterations with it, and the corpus of record is unchanged. `ar_device` takes
+    `cells`, `cell` and `session_hz`: avatar state goes to the cell's own multicast group at
+    `state_hz` and to the session group at `session_hz`; inputs, summaries, repairs and the
+    session layer go to the session group; the socket takes only the groups it joined
+    (`IP_MULTICAST_ALL` off). On this host, 16 processes in two cells heard cell-mates'
+    state at 17.5 Hz and the other cell's at 2.8 Hz, received every one of 4,365 owed
+    events, and a 16-member session (leader, 15 joins, catch-up, markers) ended with one
+    retained digest on all 16. The harness self-test still passes with cells off. Not built:
+    the leader publishing cell membership, a change of cell, and `harness.py` driving cells.
 
 Not modeled in Rev 9: the session layer of `ar_device` (leader, admission, catch-up) at 64;
 receive load on the phones at 945 frames a second; a relay of the session group between
@@ -1152,11 +1191,18 @@ out-of-range cells; the radio's own loss; narrower channel bandwidths' latency.
   listens, the mover's summary also goes to the new cell, ahead of any second-cell state
   copy; it switches when it has heard a summary from every member of the new cell and sent
   two of its own; departure is announced at the switch; it leaves the old group 250 ms later.
-- A44. **Proposed 64-participant configuration** (Rev 9; Proposed, not ruled). Eight cells
+- A44. **The 64-participant configuration** (Rev 9; Decided, 30 December 2026). Eight cells
   of 8 on `channel=manet phyBps=20000000` with `cells=8 sessionHz=3 controlHz=5 widePct=100
   repairCommon=1`, and `moveHear=1` for a change of cell. The alternative is one group of
   64 with `controlHz=5 repairCommon=2`. The second sequence number is optional while every
   input is session-wide (finding 88).
+- A45. **Burst loss** (`lossBurstUs`, Rev 9). Each directed link alternates good and bad
+  spells, exponential in length; the bad spell's mean is the knob and the link is bad
+  `lossProb` of the time. A frame sent in a bad spell is lost to that recipient.
+- A46. **Blockage by length** (`blockUs`, Rev 9) in place of whole opportunity periods.
+- A47. **Repair priority** (`repairPreempt=1`, `repairHoldBits`, Rev 9). No catch-up frame
+  goes while a requested repair waits, and the catch-up lane leaves room in the repair
+  share for two repaired events.
 
 ## 6. Open items, priority order
 
@@ -1208,12 +1254,12 @@ concern the access point, retired on 30 December 2026; they stay for the record.
 14. **Integrated RF and display mode**: video bursts and receive-quiet windows gating peer
     frames. Needs architecture version 5, which was not in the package.
 15. **Run the `.bat` files on Windows** and confirm the anchors match.
-16. **Burst loss at a matched mean**, and blockage sweeps between two and three copy
+16. **(Done in Rev 9, findings 90 and 91.) Burst loss at a matched mean**, and blockage sweeps between two and three copy
     periods, where the bounded claim ends.
 17. **Durable transactions and receipts** (section 04) are not modeled.
-18. **(Rev 9) Rule on the 64-participant configuration** (findings 81 to 84, A44): eight
-    groups of 8 with the four no-cost changes, as proposed, or one group of 64 with repair
-    once to all. Either way, adopt repair once to the group in the ICD and the session layer.
+18. **(Rev 9) Closed: the 64-participant configuration** was decided on 30 December 2026
+    (A44): eight groups of 8 with the four no-cost changes. Build repair once to the session
+    group and the hearing-driven move into the session layer.
 19. **(Rev 9) Measure receive load on the phones at 64** (findings 82, 84): about 105 to
     115 position frames a second a device in cells, about 945 in one group. The harness has
     run one cell of 8.
@@ -1227,4 +1273,10 @@ concern the access point, retired on 30 December 2026; they stay for the record.
     it and require every input to be session-wide, or keep it (3 to 4 B) to allow cell-only
     inputs. If kept, rule on its place on the wire (inside `hs`, as built, or its own
     field) and teach the Rust codec the form.
-24. **(Rev 9) Exercise a change of cell during a lockstep string** (finding 86).
+24. **(Rev 9) Done: a change of cell during a lockstep string** (finding 89).
+25. **(Rev 9) Rule on burst loss** (finding 90): three copies in 22 ms assume loss is
+    independent from copy to copy. Measure the radio's loss pattern; if it comes in bursts,
+    widen the copies' span, add interleaving across senders, or state the bound for
+    independent loss only.
+26. **(Rev 9) Finish cells in the phone program** (finding 93): the leader publishing cell
+    membership, a change of cell on hearing, and `harness.py` driving cells on phones.

@@ -659,7 +659,13 @@ impl CotCodec {
                 Field::Value => hex(message.value, 16),
                 Field::ClockOffset => message.clock_offset_us.to_string(),
                 Field::Membership => message.membership_epoch.to_string(),
-                Field::Highest => message.highest_sequence.to_string(),
+                Field::Highest => {
+                    if message.wide_sequence >= 0 {
+                        format!("{},{}", message.highest_sequence, message.wide_sequence)
+                    } else {
+                        message.highest_sequence.to_string()
+                    }
+                }
                 Field::RequestOwner => self.participant(message.request_owner).to_string(),
                 Field::Missing => message
                     .missing
@@ -1063,7 +1069,22 @@ impl CotCodec {
             },
             Field::ClockOffset => store(&mut message.clock_offset_us, parse_integer(text, 10)),
             Field::Membership => integer(&mut message.membership_epoch),
-            Field::Highest => store(&mut message.highest_sequence, parse_integer(text, 10)),
+            Field::Highest => {
+                // "cell" or "cell,session-wide"; the second number is never negative on the wire.
+                message.wide_sequence = -1;
+                match text.iter().position(|&byte| byte == b',') {
+                    None => store(&mut message.highest_sequence, parse_integer(text, 10)),
+                    Some(comma) => {
+                        store(
+                            &mut message.highest_sequence,
+                            parse_integer(&text[..comma], 10),
+                        ) && store(
+                            &mut message.wide_sequence,
+                            parse_integer(&text[comma + 1..], 10),
+                        ) && message.wide_sequence >= 0
+                    }
+                }
+            }
             Field::RequestOwner => index(&mut message.request_owner, self.participant_index(text)),
             Field::Missing => {
                 // Comma-separated integers; a trailing comma is accepted, as in the reference.

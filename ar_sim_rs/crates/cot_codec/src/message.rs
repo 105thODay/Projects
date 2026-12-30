@@ -142,6 +142,9 @@ pub struct CotMessage {
     // control and repair
     pub membership_epoch: i32,
     pub highest_sequence: i64,
+    /// Summary: the owner's highest complete session-wide sequence; -1 absent. It rides the
+    /// highest-sequence field after a comma ("cell,session-wide").
+    pub wide_sequence: i64,
     /// Repair request: whose events are missing; -1 none.
     pub request_owner: i32,
     pub missing: Vec<i64>,
@@ -188,6 +191,7 @@ impl Default for CotMessage {
             value: 0,
             membership_epoch: 0,
             highest_sequence: 0,
+            wide_sequence: -1,
             request_owner: -1,
             missing: Vec::new(),
             calibration_delta: [0.0; 4],

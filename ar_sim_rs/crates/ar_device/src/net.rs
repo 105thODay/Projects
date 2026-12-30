@@ -81,6 +81,11 @@ struct Config {
     warmup_ns: u64,
     state_hz: f64,
     summary_hz: f64,
+    /// Cells (ICD section 14): 0 = one group. With cells, avatar state goes to the cell's own
+    /// group at `state_hz` and to the session group at `session_hz`; all else goes to the session group.
+    cells: u32,
+    cell: u32,
+    session_hz: f64,
     opportunity_hz: f64,
     input_hz: f64,
     marker_hz: f64,
@@ -161,6 +166,15 @@ impl Config {
                 catchup_window_ns: seconds_ns(args.number("catchup_window_s", 10.0)?),
             })
         };
+        let cells: u32 = args.number("cells", 0)?;
+        let default_cell = match &mode {
+            Mode::Fixed { id, n } if cells > 0 => (*id as u32) / ((*n as u32 / cells).max(1)),
+            _ => 0,
+        };
+        let cell: u32 = args.number("cell", default_cell)?;
+        if cells > 0 && (cell >= cells || u32::from(group.ip().octets()[3]) + cells > 255) {
+            return Err("cell must be below cells, and the cell groups must fit above the session group's last octet".into());
+        }
         let config = Config {
             mode,
             group,
@@ -170,6 +184,9 @@ impl Config {
             warmup_ns: seconds_ns(args.number("warmup_s", 5.0)?),
             state_hz: args.number("state_hz", 15.0)?,
             summary_hz: args.number("summary_hz", 3.0)?,
+            cells,
+            cell,
+            session_hz: args.number("session_hz", 3.0)?,
             opportunity_hz: args.number("opportunity_hz", 90.0)?,
             input_hz: args.number("input_hz", 1.0)?,
             marker_hz: args.number("marker_hz", 0.0)?,
@@ -193,6 +210,7 @@ impl Config {
             ("state_hz", config.state_hz),
             ("summary_hz", config.summary_hz),
             ("opportunity_hz", config.opportunity_hz),
+            ("session_hz", config.session_hz),
         ] {
             if value <= 0.0 {
                 return Err(format!("{name} must be positive"));
@@ -413,6 +431,18 @@ impl Builder {
     }
 }
 
+/// The cell's own multicast group: the session group's address with the last octet raised by
+/// one plus the cell index, on the same port.
+fn cell_group(config: &Config) -> Option<SocketAddrV4> {
+    (config.cells > 0).then(|| {
+        let [a, b, c, d] = config.group.ip().octets();
+        SocketAddrV4::new(
+            Ipv4Addr::new(a, b, c, d + 1 + config.cell as u8),
+            config.group.port(),
+        )
+    })
+}
+
 fn open_socket(config: &Config) -> Result<UdpSocket, String> {
     let fail = |what: &str, error: std::io::Error| format!("{what}: {error}");
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
@@ -427,11 +457,22 @@ fn open_socket(config: &Config) -> Result<UdpSocket, String> {
     socket
         .set_recv_buffer_size(1 << 20)
         .map_err(|e| fail("SO_RCVBUF", e))?;
+    // Deliver only the groups this socket joined. Linux otherwise hands a socket bound to the
+    // port every group any socket on the host has joined, which would defeat the cells.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    socket
+        .set_multicast_all_v4(false)
+        .map_err(|e| fail("IP_MULTICAST_ALL", e))?;
     let bind = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, config.group.port());
     socket.bind(&bind.into()).map_err(|e| fail("bind", e))?;
     socket
         .join_multicast_v4(config.group.ip(), &config.iface)
         .map_err(|e| fail("join group", e))?;
+    if let Some(cell) = cell_group(config) {
+        socket
+            .join_multicast_v4(cell.ip(), &config.iface)
+            .map_err(|e| fail("join cell group", e))?;
+    }
     if !config.iface.is_unspecified() {
         socket
             .set_multicast_if_v4(&config.iface)
@@ -674,6 +715,9 @@ impl Receiver {
 struct Sender {
     socket: UdpSocket,
     group: SocketAddr,
+    /// The cell's group, and whether the next frame goes there and not to the session group.
+    cell_group: Option<SocketAddr>,
+    to_cell: bool,
     codec: CotCodec,
     ledger: Ledger,
     overhead_bytes: u64,
@@ -707,7 +751,11 @@ impl Sender {
             return Ok(false);
         }
         self.ledger.charge(t_ns, bits, class);
-        if let Err(error) = self.socket.send_to(wire, self.group) {
+        let to = match self.cell_group {
+            Some(cell) if self.to_cell => cell,
+            _ => self.group,
+        };
+        if let Err(error) = self.socket.send_to(wire, to) {
             self.send_failures += 1;
             writeln!(self.log, "F,{t_ns},{error}")?;
         }
@@ -832,6 +880,9 @@ pub fn run(args: &Args) -> Result<(), String> {
             "utc_start_us": utc_base_us,
             "state_hz": config.state_hz,
             "summary_hz": config.summary_hz,
+            "cells": config.cells,
+            "cell": config.cell,
+            "session_hz": config.session_hz,
             "input_hz": config.input_hz,
             "marker_hz": config.marker_hz,
             "delete_hz": config.delete_hz,
@@ -881,6 +932,8 @@ pub fn run(args: &Args) -> Result<(), String> {
     let mut sender = Sender {
         socket,
         group: SocketAddr::V4(config.group),
+        cell_group: cell_group(&config).map(SocketAddr::V4),
+        to_cell: false,
         codec,
         ledger: Ledger::new(
             config.limit_bits,
@@ -901,10 +954,12 @@ pub fn run(args: &Args) -> Result<(), String> {
     let mut choice_rng = Rng(seed ^ 0xC401CE);
     let state_period = 1e9 / config.state_hz;
     let summary_period = 1e9 / config.summary_hz;
+    let session_period = 1e9 / config.session_hz;
     let mut next_event_ns = config.warmup_ns + rng.exponential_ns(config.input_hz);
     let mut next_marker_ns = config.warmup_ns + rng.exponential_ns(config.marker_hz);
     let mut next_delete_ns = config.warmup_ns + rng.exponential_ns(config.delete_hz);
     let mut next_state_ns = 0f64;
+    let mut next_session_ns = 0f64;
     let mut next_summary_ns = 0f64;
     let mut next_calibration_ns = config.calibration_period_ns / 2;
     let mut event_sequence: i64 = 0;
@@ -1297,20 +1352,42 @@ pub fn run(args: &Args) -> Result<(), String> {
                 state_sequence += 1;
                 let message = builder.state(state_sequence, now);
                 let (wire, encode_ns) = sender.encode(&message);
+                sender.to_cell = true; // with cells, the fast stream stays inside the cell
+                let sent = sender.send(
+                    now,
+                    Class::State,
+                    MessageKind::State as i32,
+                    state_sequence,
+                    0,
+                    &wire,
+                    encode_ns,
+                );
+                sender.to_cell = false;
+                sent.map_err(io)?;
+                next_state_ns += state_period;
+                if (now as f64) > next_state_ns + state_period {
+                    next_state_ns = now as f64 + state_period; // never burst to catch up
+                }
+            }
+            // The session tier: with cells, a fresh state to every participant at the slower rate.
+            if config.cells > 0 && now as f64 >= next_session_ns {
+                state_sequence += 1;
+                let message = builder.state(state_sequence, now);
+                let (wire, encode_ns) = sender.encode(&message);
                 sender
                     .send(
                         now,
                         Class::State,
                         MessageKind::State as i32,
                         state_sequence,
-                        0,
+                        1,
                         &wire,
                         encode_ns,
                     )
                     .map_err(io)?;
-                next_state_ns += state_period;
-                if (now as f64) > next_state_ns + state_period {
-                    next_state_ns = now as f64 + state_period; // never burst to catch up
+                next_session_ns += session_period;
+                if (now as f64) > next_session_ns + session_period {
+                    next_session_ns = now as f64 + session_period;
                 }
             }
             // Repair: requests for what others lost, resends of what we own.

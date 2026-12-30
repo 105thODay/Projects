@@ -77,6 +77,11 @@ fn random_message(rng: &mut Rng, kind: MessageKind, participants: usize) -> CotM
         value: rng.next(),
         membership_epoch: rng.next() as i32,
         highest_sequence: rng.next() as i64 >> rng.below(64),
+        wide_sequence: if rng.chance(1, 2) {
+            -1
+        } else {
+            ((rng.next() >> 1) as i64) >> rng.below(63)
+        },
         request_owner: index(rng),
         missing: (0..rng.below(8))
             .map(|_| rng.next() as i64 >> rng.below(64))

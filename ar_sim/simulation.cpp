@@ -134,6 +134,7 @@ Simulation::Simulation(const DoeConfig& aConfig)
      mUtcEpochUs(0),
      mRngWifi(static_cast<uint64_t>(aConfig.mSeed) ^ 0x80211E0CA0F1C0DEULL)
 {
+   mRngBurst.seed(static_cast<uint64_t>(aConfig.mSeed) ^ 0xB0257105500DULL);
    const int     count  = static_cast<int>(mConfig.mNodes);
    const bool    common = (mConfig.mFanout == Fanout::cCOMMON);
    const SimTime warmup = mConfig.mWarmupS * TimeUnit::cPER_S;
@@ -1155,14 +1156,22 @@ void Simulation::OnOpportunity(Node& aNode)
       aNode.mRepairJobs.pop_front();
       mResult.repairFrames += 1;
    }
+   // Rev 9 (N-06): requested repair outranks the catch-up lane. No catch-up frame goes while a repair waits,
+   // and the lane leaves room in the repair share for two repaired events, so a request finds budget.
+   const bool yield = (mConfig.mRepairPreempt != 0);
    for (size_t slot : LongestWaitingFirst(aNode.mRepairLastSent))
    {
-      if (aNode.mPendingRepairFixture[slot] == 0)
+      if (aNode.mPendingRepairFixture[slot] == 0 || (yield && !aNode.mRepairJobs.empty()))
       {
          continue;
       }
-      Frame frame = NewFrame(aNode, FrameClass::cREPAIR, FrameOp::cREPAIR_FIXTURE, aNode.mFixtureTargets[slot], mConfig.mRepairBits);
-      if (Admit(aNode, FrameClass::cREPAIR, Prepare(aNode, frame)))
+      Frame         frame = NewFrame(aNode, FrameClass::cREPAIR, FrameOp::cREPAIR_FIXTURE, aNode.mFixtureTargets[slot], mConfig.mRepairBits);
+      const int64_t bits  = Prepare(aNode, frame);
+      if (yield && aNode.mLedger.RepairSumAhead(mNow, mNow) + aNode.mReservedRepair + bits > mConfig.mRepairShareBits - mConfig.mRepairHoldBits)
+      {
+         continue;
+      }
+      if (Admit(aNode, FrameClass::cREPAIR, bits))
       {
          aNode.mRepairLastSent[slot] = mNow;
          Encode(aNode, frame);
@@ -1203,6 +1212,22 @@ void Simulation::OnEncodeDone(Node& aNode, Frame aFrame)
    aNode.mMac.push_back(aFrame);
    mResult.macHigh = std::max(mResult.macHigh, static_cast<long>(aNode.mMac.size()));
    TryGrant();
+}
+
+// Rev 9 burst loss: each directed link alternates good and bad spells, exponential in length. The bad
+// spell's mean is lossBurstUs and the good spell's is set so the link is bad lossProb of the time.
+bool Simulation::LinkBad(int aSender, int aRecipient, SimTime aTime)
+{
+   LinkSpell&   link = mLinkSpell[static_cast<size_t>(aSender) * mNodes.size() + static_cast<size_t>(aRecipient)];
+   const double bad  = static_cast<double>(FromUs(mConfig.mLossBurstUs));
+   const double good = bad * (1.0 - mConfig.mLossProb) / mConfig.mLossProb;
+   while (link.mUntil <= aTime)
+   {
+      link.mBad    = link.mStarted ? !link.mBad : (Unit(mRngBurst) < mConfig.mLossProb);
+      link.mStarted = true;
+      link.mUntil += std::max<SimTime>(1, static_cast<SimTime>(-(link.mBad ? bad : good) * std::log(1.0 - Unit(mRngBurst))));
+   }
+   return link.mBad;
 }
 
 // Rev 8 multi-hop: participant 1's radio forwards a frame it heard. The forward waits out that
@@ -1276,13 +1301,13 @@ void Simulation::StartEmission(Node& aNode, Frame& aFrame)
    {
       aNode.mReservedRepair -= aFrame.mBits;
    }
-   if (mConfig.mBlockPeriods > 0 && aFrame.mOp == FrameOp::cEVENT && aFrame.mHopIndex == 0)
+   if ((mConfig.mBlockPeriods > 0 || mConfig.mBlockUs > 0) && aFrame.mOp == FrameOp::cEVENT && aFrame.mHopIndex == 0)
    {
       EventRecord& record = aNode.mEvents[static_cast<size_t>(aFrame.mEventIndex)];
       if (!record.mBlockArmed)
       {
          record.mBlockArmed = true;                  // C0: a blockage begins with the event's first copy
-         aNode.mBlockUntil  = mNow + mConfig.mBlockPeriods * mPeriod;
+         aNode.mBlockUntil  = mNow + ((mConfig.mBlockUs > 0) ? FromUs(mConfig.mBlockUs) : mConfig.mBlockPeriods * mPeriod);
       }
    }
    if (aFrame.mWire)
@@ -1444,6 +1469,10 @@ void Simulation::Deliver(const Frame& aFrame, int aRecipient, SimTime aArrival, 
       if (oneDraw)
       {
          reason = aFrame.mCommonLost ? "random_loss" : nullptr;
+      }
+      else if (applies && mConfig.mLossBurstUs > 0)
+      {
+         reason = LinkBad(aFrame.mSender, aRecipient, aFrame.mTxStart) ? "random_loss" : nullptr;
       }
       else if (applies && Unit(mRngLoss) < mConfig.mLossProb)
       {

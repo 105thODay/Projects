@@ -45,6 +45,7 @@ extern "C"
       uint64_t       value;
       int32_t        membership_epoch;
       int64_t        highest_sequence;
+      int64_t        wide_sequence;
       int32_t        request_owner;
       const int64_t* missing;
       uint64_t       missing_count;
@@ -96,6 +97,7 @@ namespace
       aOut.value                = aIn.mValue;
       aOut.membership_epoch     = aIn.mMembershipEpoch;
       aOut.highest_sequence     = aIn.mHighestSequence;
+      aOut.wide_sequence        = aIn.mWideSequence;
       aOut.request_owner        = aIn.mRequestOwner;
       aOut.missing              = aIn.mMissing.data();
       aOut.missing_count        = aIn.mMissing.size();
@@ -138,6 +140,7 @@ namespace
       out.mValue              = aIn.value;
       out.mMembershipEpoch    = aIn.membership_epoch;
       out.mHighestSequence    = aIn.highest_sequence;
+      out.mWideSequence       = aIn.wide_sequence;
       out.mRequestOwner       = aIn.request_owner;
       out.mMissing.assign(aIn.missing, aIn.missing + aIn.missing_count);
       std::memcpy(out.mCalibrationDelta, aIn.calibration_delta, sizeof(out.mCalibrationDelta));

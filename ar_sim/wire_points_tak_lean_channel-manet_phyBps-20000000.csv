@@ -1,0 +1,17 @@
+point,test,result,service,profile,kbps,control_kbps,decode_fail,avatar_near_p95,avatar_far_p95,marker_near_p95,marker_far_p95
+"TAK v1, lean schema","two erasures, human renewal input",on time; worst L 90 ms; state 108 ms; 50 kbps; airtime 4 %,3/3,3/3,49.5,6.0,0,0.292,2.311,0.317,2.297
+"TAK v1, lean schema","phase sweep, two erasures, periodic input",432 of 432; worst L 90 ms,432/432,432/432,,,,,,,
+"TAK v1, lean schema","all 16 fire 7-pull strings in lockstep, 154 ms splits, two erasures",on time; worst L 90 ms; state 101 ms; 50 kbps; airtime 4 %,3/3,3/3,49.8,6.0,0,0.305,2.165,0.399,2.344
+"TAK v1, lean schema","all 16 fire 10-pull strings in lockstep, 100 ms splits, two erasures",on time; worst L 80 ms; state 100 ms; 51 kbps; airtime 4 %,3/3,3/3,50.6,6.0,0,0.337,2.098,0.444,2.136
+"TAK v1, lean schema","jitter 10 ms, two erasures",on time; worst L 100 ms; state 114 ms; 50 kbps; airtime 4 %,3/3,0/3,49.6,6.0,0,0.252,2.283,0.324,2.409
+"TAK v1, lean schema",independent loss 1 %,on time; worst L 85 ms; state 108 ms; 49 kbps; airtime 4 %,3/3,3/3,49.5,5.9,0,0.271,2.147,0.325,2.187
+"TAK v1, lean schema",independent loss 3 %,on time; worst L 81 ms; state 109 ms; 50 kbps; airtime 4 %,3/3,3/3,49.6,6.0,0,0.291,2.332,0.309,2.522
+"TAK v1, lean schema","two erasures, 1 % loss, 5 ms jitter",1.0 % late; worst L 4054 ms; state 111 ms; 50 kbps; airtime 4 %,0/3,0/3,50.2,6.1,0,0.264,2.229,0.377,2.282
+"TAK v1, lean schema","blockage, 1 copy period",1.9 % late; worst L 3108 ms; state 108 ms; 51 kbps; airtime 4 %,0/3,0/3,50.9,6.3,0,0.264,2.223,0.306,2.276
+"TAK v1, lean schema","blockage, 2 copy periods",50.9 % late; worst L 8760 ms; state 142 ms; 87 kbps; airtime 7 %,0/3,0/3,87.1,15.6,0,0.29,2.237,0.435,2.305
+"TAK v1, lean schema","blockage, 3 copy periods",97.5 % late; worst L 28359 ms; state 228 ms; 112 kbps; airtime 9 %,0/3,0/3,111.7,26.3,0,0.395,2.505,0.773,2.711
+"TAK v1, lean schema",blackout 50 ms every 10 s,0.3 % late; worst L 1921 ms; state 108 ms; 50 kbps; airtime 4 %,1/3,1/3,49.7,6.0,0,0.272,2.199,0.318,2.31
+"TAK v1, lean schema",duplicates and reordering,on time; worst L 82 ms; state 108 ms; 50 kbps; airtime 4 %,3/3,0/3,49.5,6.0,0,0.285,2.132,0.315,2.231
+"TAK v1, lean schema","partition 1 s, replay, takeover",0.2 % late; worst L 3011 ms; state 108 ms; 50 kbps; airtime 4 %,0/3,0/3,49.6,5.9,0,0.267,2.083,0.313,2.248
+"TAK v1, lean schema","PHY 5 Mbit/s, two erasures",on time; worst L 90 ms; state 108 ms; 50 kbps; airtime 4 %,3/3,3/3,49.5,6.0,0,0.292,2.311,0.317,2.297
+"TAK v1, lean schema","PHY 2 Mbit/s, two erasures",on time; worst L 90 ms; state 108 ms; 50 kbps; airtime 4 %,3/3,3/3,49.5,6.0,0,0.292,2.311,0.317,2.297

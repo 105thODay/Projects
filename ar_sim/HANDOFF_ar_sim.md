@@ -1,6 +1,6 @@
 # HANDOFF — Networked AR Renderer Networking Simulator (`ar_sim`)
 
-_Rev 8, 2026-12-30: 64 participants as eight multicast cells of 8; a MANET radio as a black-box channel built from the StreamCaster MINI 5200 data sheet, now the operating channel; a session tier that reaches every participant; a mid-match change of cell (section 3f)._
+_Rev 8, 2026-12-30: 64 participants as eight multicast cells of 8; a MANET radio as a black-box channel built from the StreamCaster MINI 5200 data sheet, now the operating channel; a session tier that reaches every participant; a mid-match change of cell; the ICD's section 10 and the margin tests rerun on the MANET channel (section 3f). The access-point concept was retired on 30 December 2026._
 _Rev 7, 2026-11-13: the ideal medium again, with TAK Protocol v1 (lean) as the wire format for every run; the matrix, the human-input search, the 16-participant battery and the player-count limits rerun that way (section 3e)._
 _Rev 6: encoded-wire CoT in the simulator, serverless anchor sharing over the peer positioning function, an 802.11 access-point channel with contention and DTIM buffering, and the player-count limits rerun on it (section 3d)._
 _Rev 5: measured CoT encodings in place of abstract frame sizes, and human motor limits on input (section 3c)._
@@ -55,6 +55,8 @@ copies at consecutive 90 Hz opportunities; a recipient applies it at most once.
 | `tools/cell_study.py` | Rev 8: one cell of 8, eight cells of 8 on one channel, and one group of 64, on the ideal and access-point channels → `cell_study.md/.csv` (168 runs, about 6 min) |
 | `tools/manet_study.py` | Rev 8: the cells on the black-box MANET channel across six channel rates and two latency shapes → `manet_study.md/.csv` (192 runs, about 4 min) |
 | `tools/tier_study.py` | Rev 8: eight cells of 8 on the MANET channel with a session tier and one participant changing cell → `tier_study.md/.csv` (72 runs of ten seeds, about 9 min) |
+| `tools/section10_manet.py` | Rev 8: the Network Layer ICD's section 10 tests on the ideal channel and on the MANET channel with bounded and exponential latency → `section10_manet.md` (about 2 min) |
+| `tools/margin_manet.py` | Rev 8: blockage, send-opportunity rate, blackouts, lockstep strings and the phase sweep at 8 participants, ideal beside MANET → `margin_manet.md` (about 1 min) |
 | `profile/` | the package's JSON profile and requirement register, as delivered |
 
 Build (Linux check): `./build.sh`, which runs `g++ -std=c++17 -O2 -Wall -Wextra -Wconversion -Wno-sign-conversion alignment.cpp analytic_checks.cpp ar_sim.cpp codec_selftest.cpp cot_codec.cpp doe_config.cpp rf_feasibility.cpp rolling_ledger.cpp simulation.cpp trace_writer.cpp wifi_channel.cpp -o ar_sim`
@@ -763,6 +765,45 @@ One participant changes cell mid-match (ruling A37).
     second copy goes out at about 6.5 Hz with no session tier, 5.5 Hz at a 1 Hz session
     rate and 2 Hz at 5 Hz, against 15 Hz in the first cell.
 
+### Margin on the MANET channel (`section10_manet.md`, `margin_manet.md`, `wire_points_tak_lean_channel-manet_phyBps-20000000.md`)
+
+Eight participants, one cell, 20 Mbit/s, latency uniform on 0 to 14 ms; three 60 s seeds. The
+ideal-channel column reruns the same commands and reproduces the ICD's first section 10 figures.
+
+| test | ideal channel | MANET channel |
+|---|---|---|
+| two erasures on every urgent event | 9,135 of 9,135; 76.2 ms | 9,135 of 9,135; 89.9 ms |
+| 3 % independent loss | on time; 75.4 ms | on time; 87.3 ms |
+| 10 ms jitter plus two erasures | on time; 86.1 ms | on time; 99.3 ms |
+| duplicates and reordering | on time; 65.1 ms | on time; 79.5 ms |
+| phase sweep, two erasures | 432 of 432; 76 ms | 432 of 432; 90 ms |
+| all fire 7-pull / 10-pull strings in lockstep | on time; 78 / 69 ms | on time; 89 / 80 ms |
+| blockage, 1 / 2 copy periods | on time / 5.4 % late | 1.5 % / 49.3 % late |
+| 60 opportunities a second, two erasures | on time; 93 ms | 9.0 % late; 106 ms |
+| 45 opportunities a second, one erasure | on time; 87 ms | 0.4 % late; 101 ms |
+| blackout 50 / 100 / 250 ms every 10 s | 0.7 / 1.2 / 2.8 % late | 0.5 / 1.1 / 2.9 % late |
+| recovery at 3 Hz summaries, blackout / partition | 0.67 s / 0.67 s | 1.07 s / 0.69 s |
+
+61. **The radio's latency takes 13 to 14 ms from every deadline test.** All still pass with
+    bounded latency; 10 ms jitter with two erasures passes with 0.7 ms to spare. With an
+    exponential latency the four section 10 tests put 8,967, 9,121, 8,712 and 9,114 of 9,135
+    events on time.
+62. **Varying latency erodes the spacing of the three copies.** Copies leave 11.1 ms apart,
+    then each waits its own latency, in order. The third copy falls inside a one-period
+    blockage when the first waited at least 11.1 ms longer than the third: (14 − 11.1)² / (2 · 14²),
+    about 2 %, against 1.5 % measured. It falls inside a two-period blockage whenever it waited
+    less than the first: half the time, against 49 % measured. At 16 participants the same
+    rows read 1.9 % and 51 % (ideal: on time and 8.9 %). This rests on A35's in-order latency.
+63. **Ninety opportunities a second is now a requirement.** At 60, two erasures passed on the
+    ideal channel at 93 ms and are 9 % late on the MANET channel.
+64. **Recovery moves in steps of one summary period.** The latency sometimes carries a repair
+    into the next period: 0.67 s becomes 1.07 s after a blackout at 3 Hz summaries. Nothing
+    was left unrecovered, and integrity held in every run.
+
+The 16-participant battery (Rev 5 operating point) passes every bounded test on the MANET
+channel at about 90 ms, lockstep strings and the phase sweep included. Its 5 and 2 Mbit/s
+rows are void in that run: the channel argument sets the rate for every row.
+
 Not modeled in Rev 8: markers, deletes and the session record on the session tier; the
 session layer of `ar_device` (leader, admission, catch-up), which still runs one cell;
 cells above 8; cells out of range of each other; the radio's own loss.
@@ -902,7 +943,8 @@ Silvus demonstration reported an average latency under 45 ms in a loaded network
   mean is the data sheet's 7 ms (`manetLatencyUs`); the shape is not in the data sheet, so
   `manetTail=0` draws it uniform on 0 to twice the mean and `manetTail=1` exponential. One
   hop; every cell in range of every other; no loss of the radio's own; no radio framing
-  charged to NET-002. None of this is a measured property of the radio.
+  charged to NET-002. None of this is a measured property of the radio. Keeping a sender's
+  frames in order is what lets a long wait close the gap between copies (finding 62).
 - A36. **Session tier** (`sessionHz`). At that rate each participant sends its newest state
   as a second emission addressed to every participant, in the state class. Markers, deletes
   and the session record, which belong on this tier, are not modeled.
@@ -918,12 +960,15 @@ Silvus demonstration reported an average latency under 45 ms in a loaded network
 
 ## 6. Open items, priority order
 
-_Renumbered in Rev 8: items 1 to 4 are new; Rev 7's items follow as 5 to 17._
+_Renumbered in Rev 8: items 1 to 4 are new; Rev 7's items follow as 5 to 17. Items 5 to 7
+concern the access point, retired on 30 December 2026; they stay for the record._
 
 1. **Measure the radio** (findings 54 to 56, A35): the latency distribution under load,
    the rate it gives multicast frames at 20, 10 and 5 MHz, how long a group join takes to
-   reach the mesh, and whether cells out of range reuse the channel. The two-erasure
-   result turns on the latency's tail.
+   reach the mesh, whether it keeps a sender's frames in order, and whether cells out of
+   range reuse the channel. The two-erasure result turns on the latency's tail; the
+   blockage result (finding 62) turns on how the latency varies from frame to frame. If
+   the spacing cannot be kept, widen it or drop the one-period blockage claim.
 2. **Rule on the two tiers and build the session tier into the session layer** (findings
    57 to 60, A36): what rides it (markers, deletes, the session record), at what position
    rate, and whether one session leader publishes cell membership or each cell elects its
@@ -933,8 +978,8 @@ _Renumbered in Rev 8: items 1 to 4 are new; Rev 7's items follow as 5 to 17._
    above 8 are not yet simulated.
 4. **Rule on the reserves during a move** (finding 60): accept a second-cell state rate of
    2 to 6.5 Hz, or lend part of the repair share to a mover.
-5. **Access-point topology, if Wi-Fi returns** (findings 36 to 41; the MANET channel is the
-   operating channel from Rev 8). Through a
+5. **Access-point topology (retired)** (findings 36 to 41; the MANET radio is the radio from
+   30 December 2026). Through a
    standard access point the design carries 16 players only with normal input and no
    injected loss; the profile's two-erasure bound holds only with group frames converted
    to unicast, and only up to 14. Options to rule on: an AP that converts group frames to

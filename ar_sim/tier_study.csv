@@ -1,0 +1,73 @@
+workload,session_hz,radio,case,passed,owed,late,late_pct,worst_ms,kbps,max_rolling,violations,busy,cell_age_p95,session_age_p95,session_age_max,move_owed,move_late,state_copies,mover_max_rolling
+normal,0,"20 Mbit/s, latency 0 to 14 ms",no injected loss,True,110949,0,0.0,67.617,69.44,132512,0,22.32,78.2,-1.0,-1.0,758,0,13.1,117048
+normal,1,"20 Mbit/s, latency 0 to 14 ms",no injected loss,True,110962,0,0.0,67.803,74.67,138592,0,24.05,77.9,943.0,2201.1,787,0,10.8,118576
+normal,2,"20 Mbit/s, latency 0 to 14 ms",no injected loss,True,110962,0,0.0,67.782,77.12,138728,0,24.82,78.6,503.0,976.2,787,0,9.4,122168
+normal,5,"20 Mbit/s, latency 0 to 14 ms",no injected loss,True,110962,0,0.0,67.721,85.53999999999999,140952,0,27.46,83.5,241.8,971.7,787,0,4.1,129208
+together by cell,0,"20 Mbit/s, latency 0 to 14 ms",no injected loss,True,107930,0,0.0,67.738,69.1,99072,0,22.15,78.1,-1.0,-1.0,750,0,13.7,99072
+together by cell,1,"20 Mbit/s, latency 0 to 14 ms",no injected loss,True,107930,0,0.0,67.945,74.47,101208,0,23.98,78.6,943.3,2088.1,750,0,11.1,97032
+together by cell,2,"20 Mbit/s, latency 0 to 14 ms",no injected loss,True,107930,0,0.0,67.722,77.01,101480,0,24.73,78.9,501.7,1082.3,750,0,10.0,99936
+together by cell,5,"20 Mbit/s, latency 0 to 14 ms",no injected loss,True,107930,0,0.0,67.756,85.28999999999999,101832,0,27.36,84.2,242.2,1036.1,750,0,3.7,100048
+strings by cell,0,"20 Mbit/s, latency 0 to 14 ms",no injected loss,True,126309,0,0.0,68.033,70.71000000000001,165328,0,22.68,78.2,-1.0,-1.0,1569,0,13.2,165328
+strings by cell,1,"20 Mbit/s, latency 0 to 14 ms",no injected loss,True,126311,0,0.0,68.304,76.03,166488,0,24.42,78.5,942.6,1912.0,1571,0,11.3,166056
+strings by cell,2,"20 Mbit/s, latency 0 to 14 ms",no injected loss,True,126311,0,0.0,68.077,78.63,166496,0,25.27,79.0,501.5,1023.2,1571,0,9.3,165152
+strings by cell,5,"20 Mbit/s, latency 0 to 14 ms",no injected loss,True,126311,0,0.0,67.955,86.9,166512,0,27.88,85.0,242.6,1324.5,1571,0,4.2,166288
+normal,0,"20 Mbit/s, latency 0 to 14 ms",two erasures,True,110949,0,0.0,89.979,69.44,132512,0,22.32,78.2,-1.0,-1.0,758,0,13.1,117048
+normal,1,"20 Mbit/s, latency 0 to 14 ms",two erasures,True,110962,0,0.0,90.009,74.65,138592,0,24.05,77.9,943.0,2201.1,787,0,10.9,118576
+normal,2,"20 Mbit/s, latency 0 to 14 ms",two erasures,True,110962,0,0.0,89.999,77.12,138728,0,24.82,78.6,503.0,976.2,787,0,9.4,122168
+normal,5,"20 Mbit/s, latency 0 to 14 ms",two erasures,True,110962,0,0.0,89.778,85.51,142192,0,27.47,83.5,241.7,1030.6,787,0,3.9,129424
+together by cell,0,"20 Mbit/s, latency 0 to 14 ms",two erasures,True,107930,0,0.0,90.013,69.1,99072,0,22.15,78.1,-1.0,-1.0,750,0,13.7,99072
+together by cell,1,"20 Mbit/s, latency 0 to 14 ms",two erasures,True,107930,0,0.0,89.994,74.49,101472,0,23.98,78.6,943.3,1834.7,750,0,11.3,101472
+together by cell,2,"20 Mbit/s, latency 0 to 14 ms",two erasures,True,107930,0,0.0,89.939,76.97,101480,0,24.73,78.9,501.7,1082.3,750,0,10.4,99936
+together by cell,5,"20 Mbit/s, latency 0 to 14 ms",two erasures,True,107930,0,0.0,90.138,85.3,101784,0,27.35,84.2,242.2,1036.1,750,0,4.0,100048
+strings by cell,0,"20 Mbit/s, latency 0 to 14 ms",two erasures,True,126309,0,0.0,90.31,70.71000000000001,165328,0,22.68,78.2,-1.0,-1.0,1569,0,13.2,165328
+strings by cell,1,"20 Mbit/s, latency 0 to 14 ms",two erasures,True,126311,0,0.0,90.174,76.05,166480,0,24.43,78.5,942.6,1912.0,1571,0,11.0,166056
+strings by cell,2,"20 Mbit/s, latency 0 to 14 ms",two erasures,True,126311,0,0.0,90.134,78.61,166496,0,25.27,79.0,501.7,1023.2,1571,0,9.6,164880
+strings by cell,5,"20 Mbit/s, latency 0 to 14 ms",two erasures,True,126311,0,0.0,90.054,86.95,166512,0,27.88,85.0,242.6,1036.1,1571,0,4.5,165832
+normal,0,"10 Mbit/s, latency 0 to 14 ms",no injected loss,True,110949,0,0.0,68.136,69.42,131688,0,44.63,78.4,-1.0,-1.0,758,0,12.9,117096
+normal,1,"10 Mbit/s, latency 0 to 14 ms",no injected loss,True,110962,0,0.0,68.593,74.63,135192,0,48.01,78.2,943.0,2202.1,787,0,10.7,123424
+normal,2,"10 Mbit/s, latency 0 to 14 ms",no injected loss,True,110962,0,0.0,68.961,77.1,138784,0,49.59,78.6,503.2,1121.9,787,0,9.1,122688
+normal,5,"10 Mbit/s, latency 0 to 14 ms",no injected loss,True,110962,0,0.0,68.381,85.51,140928,0,54.91,83.7,242.1,920.1,787,0,3.7,129248
+together by cell,0,"10 Mbit/s, latency 0 to 14 ms",no injected loss,True,107930,0,0.0,71.684,69.1,97256,0,44.35,78.5,-1.0,-1.0,750,0,14.0,97256
+together by cell,1,"10 Mbit/s, latency 0 to 14 ms",no injected loss,True,107930,0,0.0,70.013,74.47,100992,0,47.91,78.9,943.0,1850.9,750,0,11.5,97336
+together by cell,2,"10 Mbit/s, latency 0 to 14 ms",no injected loss,True,107930,0,0.0,70.038,77.02000000000001,101840,0,49.47,79.3,501.9,1627.7,750,0,9.1,97600
+together by cell,5,"10 Mbit/s, latency 0 to 14 ms",no injected loss,True,107930,0,0.0,72.453,85.28,101920,0,54.74,85.5,242.7,979.3,750,0,3.1,99656
+strings by cell,0,"10 Mbit/s, latency 0 to 14 ms",no injected loss,True,126309,0,0.0,85.013,70.71000000000001,164624,0,45.39,78.8,-1.0,-1.0,1569,0,13.1,164624
+strings by cell,1,"10 Mbit/s, latency 0 to 14 ms",no injected loss,True,126311,0,0.0,90.728,76.0,165896,0,48.86,79.6,943.6,2439.9,1571,0,10.5,164544
+strings by cell,2,"10 Mbit/s, latency 0 to 14 ms",no injected loss,True,126311,0,0.0,90.354,78.59,166552,0,50.47,80.2,502.5,1145.2,1571,0,10.4,165256
+strings by cell,5,"10 Mbit/s, latency 0 to 14 ms",no injected loss,True,126311,0,0.0,95.282,86.85,166520,0,55.72,88.1,243.7,992.9,1571,0,3.9,165608
+normal,0,"10 Mbit/s, latency 0 to 14 ms",two erasures,True,110949,0,0.0,90.438,69.42,131688,0,44.63,78.4,-1.0,-1.0,758,0,12.9,117096
+normal,1,"10 Mbit/s, latency 0 to 14 ms",two erasures,True,110962,0,0.0,90.543,74.63,135192,0,48.01,78.2,943.0,2202.1,787,0,10.7,123424
+normal,2,"10 Mbit/s, latency 0 to 14 ms",two erasures,True,110962,0,0.0,90.509,77.1,138784,0,49.59,78.6,503.2,1121.9,787,0,9.4,122688
+normal,5,"10 Mbit/s, latency 0 to 14 ms",two erasures,True,110962,0,0.0,90.533,85.51,141160,0,54.92,83.6,241.8,948.5,787,0,4.0,129248
+together by cell,0,"10 Mbit/s, latency 0 to 14 ms",two erasures,True,107930,0,0.0,96.151,69.1,97256,0,44.35,78.5,-1.0,-1.0,750,0,14.0,97256
+together by cell,1,"10 Mbit/s, latency 0 to 14 ms",two erasures,True,107930,0,0.0,92.523,74.46000000000001,101440,0,47.91,78.9,943.5,1680.7,750,0,11.3,98088
+together by cell,2,"10 Mbit/s, latency 0 to 14 ms",two erasures,True,107930,0,0.0,92.635,77.02000000000001,101840,0,49.47,79.3,501.9,1627.7,750,0,9.1,97600
+together by cell,5,"10 Mbit/s, latency 0 to 14 ms",two erasures,True,107930,0,0.0,94.454,85.28,101768,0,54.74,85.5,242.7,944.6,750,0,3.2,101208
+strings by cell,0,"10 Mbit/s, latency 0 to 14 ms",two erasures,False,126309,810,0.6412844690402109,109.103,70.72,165992,0,45.39,78.8,-1.0,-1.0,1569,7,13.2,164624
+strings by cell,1,"10 Mbit/s, latency 0 to 14 ms",two erasures,False,126311,2343,1.8549453333438892,117.394,76.0,166432,0,48.8,79.6,943.3,2439.9,1571,5,10.8,164968
+strings by cell,2,"10 Mbit/s, latency 0 to 14 ms",two erasures,False,126311,2822,2.2341680455383934,114.776,78.58,166672,0,50.46,80.2,502.5,1004.6,1571,5,9.8,165040
+strings by cell,5,"10 Mbit/s, latency 0 to 14 ms",two erasures,False,126311,5348,4.233993872267657,121.533,86.86,166584,0,55.7,87.5,243.5,982.9,1571,22,4.1,166112
+normal,0,"20 Mbit/s, exponential latency",no injected loss,False,110949,97,0.08742755680537904,121.362,69.44,130712,0,22.34,79.0,-1.0,-1.0,758,0,13.4,117032
+normal,1,"20 Mbit/s, exponential latency",no injected loss,False,110962,119,0.10724392134244155,119.868,74.7,135584,0,24.08,79.7,942.9,2524.0,787,0,10.9,124568
+normal,2,"20 Mbit/s, exponential latency",no injected loss,False,110962,57,0.05136893711360646,125.074,77.16,142272,0,24.81,80.4,502.9,982.2,787,0,9.8,124592
+normal,5,"20 Mbit/s, exponential latency",no injected loss,False,110962,55,0.04956651826751501,107.654,85.52000000000001,141864,0,27.43,86.4,241.9,979.2,787,0,4.1,129232
+together by cell,0,"20 Mbit/s, exponential latency",no injected loss,False,107930,56,0.051885481330491985,110.427,69.11,102720,0,22.15,79.0,-1.0,-1.0,750,0,13.1,99992
+together by cell,1,"20 Mbit/s, exponential latency",no injected loss,False,107930,49,0.04539979616418049,108.553,74.42999999999999,105864,0,23.96,79.8,942.4,2435.7,750,0,11.1,101384
+together by cell,2,"20 Mbit/s, exponential latency",no injected loss,False,107930,71,0.0657833781154452,114.833,76.97,105584,0,24.69,80.7,502.2,983.0,750,0,10.4,102704
+together by cell,5,"20 Mbit/s, exponential latency",no injected loss,False,107930,78,0.0722690632817567,111.949,85.22999999999999,105864,0,27.33,86.8,242.7,942.4,750,0,3.9,104008
+strings by cell,0,"20 Mbit/s, exponential latency",no injected loss,False,126309,114,0.09025485119825191,120.936,70.78,165600,0,22.7,79.0,-1.0,-1.0,1569,8,13.4,165600
+strings by cell,1,"20 Mbit/s, exponential latency",no injected loss,False,126311,106,0.0839198486275938,125.973,76.08,166096,0,24.44,79.8,942.5,2427.7,1571,1,10.6,165744
+strings by cell,2,"20 Mbit/s, exponential latency",no injected loss,False,126311,87,0.0688776116094402,126.864,78.56,166384,0,25.23,80.5,502.3,974.1,1571,4,9.2,165264
+strings by cell,5,"20 Mbit/s, exponential latency",no injected loss,False,126311,121,0.09579529890508348,114.821,86.88,166440,0,27.86,87.2,243.0,957.9,1571,10,3.5,165720
+normal,0,"20 Mbit/s, exponential latency",two erasures,False,110949,2265,2.0414785171565315,171.347,69.44,130712,0,22.34,79.0,-1.0,-1.0,758,9,13.4,117032
+normal,1,"20 Mbit/s, exponential latency",two erasures,False,110962,2421,2.181828013193706,142.033,74.66,135584,0,24.08,79.7,942.9,2524.0,787,23,10.8,124568
+normal,2,"20 Mbit/s, exponential latency",two erasures,False,110962,2245,2.023215154737658,151.567,77.17,142272,0,24.81,80.4,502.9,982.2,787,23,9.8,124592
+normal,5,"20 Mbit/s, exponential latency",two erasures,False,110962,2404,2.1665074530019286,147.05,85.5,142112,0,27.44,86.4,241.9,980.0,787,20,4.4,129352
+together by cell,0,"20 Mbit/s, exponential latency",two erasures,False,107930,2362,2.1884554804039653,175.746,69.11,102720,0,22.15,79.0,-1.0,-1.0,750,9,13.1,99992
+together by cell,1,"20 Mbit/s, exponential latency",two erasures,False,107930,2498,2.3144630779208746,136.526,74.42999999999999,105864,0,23.96,79.8,942.4,2435.7,750,6,11.1,101384
+together by cell,2,"20 Mbit/s, exponential latency",two erasures,False,107930,2268,2.1013619938849253,136.425,76.95,105584,0,24.69,80.7,502.2,983.0,750,7,10.2,102704
+together by cell,5,"20 Mbit/s, exponential latency",two erasures,False,107930,2387,2.211618641712221,165.215,85.27000000000001,105888,0,27.33,88.2,242.7,954.7,750,6,3.9,101496
+strings by cell,0,"20 Mbit/s, exponential latency",two erasures,False,126309,2749,2.1764086486315306,153.511,70.78,165600,0,22.7,79.0,-1.0,-1.0,1569,34,13.4,165600
+strings by cell,1,"20 Mbit/s, exponential latency",two erasures,False,126311,2702,2.1391644433184758,139.384,76.1,166096,0,24.44,79.8,942.5,2427.7,1571,54,10.1,165528
+strings by cell,2,"20 Mbit/s, exponential latency",two erasures,False,126311,2623,2.0766204051903636,147.543,78.57000000000001,166240,0,25.23,80.5,502.3,980.8,1571,39,9.0,165264
+strings by cell,5,"20 Mbit/s, exponential latency",two erasures,False,126311,2720,2.1534149836514636,142.971,86.89,166456,0,27.86,87.7,243.0,998.6,1571,17,2.5,166160

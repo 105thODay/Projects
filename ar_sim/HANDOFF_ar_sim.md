@@ -1,5 +1,6 @@
 # HANDOFF — Networked AR Renderer Networking Simulator (`ar_sim`)
 
+_Rev 8, 2026-12-30: 64 participants as eight multicast cells of 8; a MANET radio as a black-box channel built from the StreamCaster MINI 5200 data sheet, now the operating channel; a session tier that reaches every participant; a mid-match change of cell (section 3f)._
 _Rev 7, 2026-11-13: the ideal medium again, with TAK Protocol v1 (lean) as the wire format for every run; the matrix, the human-input search, the 16-participant battery and the player-count limits rerun that way (section 3e)._
 _Rev 6: encoded-wire CoT in the simulator, serverless anchor sharing over the peer positioning function, an 802.11 access-point channel with contention and DTIM buffering, and the player-count limits rerun on it (section 3d)._
 _Rev 5: measured CoT encodings in place of abstract frame sizes, and human motor limits on input (section 3c)._
@@ -51,6 +52,9 @@ copies at consecutive 90 Hz opportunities; a recipient applies it at most once.
 | `tools/wire_point_tests.py` | Rev 6: the section 3c battery at 16 participants with encoded wire and alignment → `wire_points.md/.csv`; extra arguments go to every run (`channel=wifi_ap wifiVoice=0` → `wire_points_channel-wifi_ap_wifiVoice-0.md`) |
 | `tools/player_limits.py` | Rev 6: player-count limits for 2 cases × 5 workloads × 6 channels → `player_limits.md/.csv` (cached; about 30 min from empty). Rev 7: `wire=tak_lean channels=ideal` → `player_limits_tak_lean_ideal.md/.csv` (about 11 min) |
 | Rev 7 TAK runs | `make_matrix.py tak`, run `run_matrix_tak.sh`, `summarize_matrix.py ar_matrix_tak.txt ar_summary_tak` (94 groups, 4 min); `human_input_search.py tak`; `wire_point_tests.py forms=tak_lean` |
+| `tools/cell_study.py` | Rev 8: one cell of 8, eight cells of 8 on one channel, and one group of 64, on the ideal and access-point channels → `cell_study.md/.csv` (168 runs, about 6 min) |
+| `tools/manet_study.py` | Rev 8: the cells on the black-box MANET channel across six channel rates and two latency shapes → `manet_study.md/.csv` (192 runs, about 4 min) |
+| `tools/tier_study.py` | Rev 8: eight cells of 8 on the MANET channel with a session tier and one participant changing cell → `tier_study.md/.csv` (72 runs of ten seeds, about 9 min) |
 | `profile/` | the package's JSON profile and requirement register, as delivered |
 
 Build (Linux check): `./build.sh`, which runs `g++ -std=c++17 -O2 -Wall -Wextra -Wconversion -Wno-sign-conversion alignment.cpp analytic_checks.cpp ar_sim.cpp codec_selftest.cpp cot_codec.cpp doe_config.cpp rf_feasibility.cpp rolling_ledger.cpp simulation.cpp trace_writer.cpp wifi_channel.cpp -o ar_sim`
@@ -85,6 +89,10 @@ checkNearM checkFarM arenaM`), `channel=ideal|wifi_ap` (with `group=basic|unicas
 wifiDtimPeriod wifiBeaconUs wifiDataMbps wifiBasicMbps wifiAckMbps wifiMacBytes wifiRetryLimit chargeMac`),
 `udpIpBytes authBytes datagramLimitBytes`, and `syncPhases=2`.
 
+Rev 8 knobs, all off by default: `cells=<n>` (equal multicast groups on the one channel), `syncPhases=3` (one input
+instant per cell), `channel=manet` (with `phyBps manetLatencyUs manetTail`), `sessionHz` (the session tier), and
+`moveAtS moveOverlapMs` (participant 0 changes cell).
+
 ## 2. VERIFIED BASELINE — regression anchors
 
 1. `ar_sim analytic` ends `analytic checks: 0 failures` (12 timing vectors, 6 boundary
@@ -106,6 +114,10 @@ should match across compilers. That has not been confirmed on MSVC.
    `TAK cross-check: 12 files, 0 failures`. The Rev 6 features draw from their own random
    streams, so anchors 1 to 4 are unchanged with them off; they were rechecked after every
    Rev 6 change.
+
+6. (Rev 8) With the Rev 8 knobs off, anchors 1 to 5 and two 8-participant operating-point
+   runs (ideal and access point, three seeds each) print the same lines as before the
+   change; they were rechecked after every Rev 8 edit.
 
 ## 3. Results (97 run groups, 405 runs, about 25 s; full tables in `ar_summary.md`)
 
@@ -657,6 +669,108 @@ Each cell: no injected loss / **two erasures**; lean XML (section 3d) in parenth
     must cross the one channel within a copy period; a smaller message only buys more
     participants per period.
 
+## 3f. Sixty-four participants: cells, a MANET radio, two tiers and a change of cell (Rev 8)
+
+A dismounted team larger than a squad cannot share one fast group: 64 participants firing
+together cannot cross one channel inside a copy period (finding 50). Rev 8 splits the 64
+into eight cells of 8, each its own multicast group, and asks what the split buys, on which
+radio, and what a participant who changes cell costs.
+
+Every run uses the November operating point (state 15 Hz, summaries 3 Hz, an urgent reserve
+of 86,184 bits and a repair share of 32,000 bits, neither lent), lean TAK, alignment on and
+common delivery. "By cell" (`syncPhases=3`) fires each cell's members at one instant, each
+cell at its own instant; it is the squad volley, where `syncPhases=2` is all 64 at once.
+
+### Cells on the Rev 6 and Rev 7 channels (`cell_study.md`; three 30 s seeds)
+
+Ideal 10 Mbit/s channel, two erasures on every urgent event. Each cell: late inputs /
+worst input-to-effect.
+
+| workload | one cell of 8, own channel | 8 cells of 8, one channel | one group of 64 |
+|---|---|---|---|
+| normal input | 0 % / 76 ms | 0 % / 77 ms | 0 % / 77 ms |
+| together by cell | 0 % / 75 ms | 0 % / 78 ms | 100 % / 133 ms |
+| 7-pull strings by cell | 0 % / 76 ms | 0 % / 92 ms | 99.9 % / 136 ms |
+| all 64 at one instant | 0 % / 76 ms | 100 % / 136 ms | 100 % / 136 ms |
+
+51. **Cells buy no airtime on a shared channel.** The channel is 45 % busy with cells or
+    without, at 70 kbit/s per sender, because every frame still occupies the air for all 64.
+52. **Cells bound who fires together.** A squad volley and squad strings pass with seven
+    other squads on the channel; in one group of 64 the same inputs are late. A 64-participant
+    volley fails either way.
+53. **One access point fails at 64 in every relay mode.** Group frames at the basic rate on
+    best effort: 99.6 % of normal inputs late. On AC_VO: 0.3 % late with no injected loss,
+    14 % under two erasures. Converted to unicast for the cell's members only: 2.8 % and 24 %.
+
+### The MANET radio as a black box (`manet_study.md`; `channel=manet`)
+
+The StreamCaster MINI 5200 data sheet states a 7 ms average latency at 20 MHz, a rate of
+up to 100 Mbit/s (adaptive), and bandwidths of 20, 10, 5, 2.5 and 1.25 MHz. It does not
+describe the medium access. The model therefore holds each frame for a radio latency that
+averages 7 ms, then gives it a turn on one collision-free channel at `phyBps` (ruling A35).
+Members of a cell are one hop apart; all eight cells are in range of each other on one
+frequency.
+
+Eight cells of 8, latency uniform on 0 to 14 ms, two erasures. Each cell: late inputs /
+worst input-to-effect.
+
+| workload | 100 Mbit/s | 20 Mbit/s | 10 Mbit/s | 5 Mbit/s |
+|---|---|---|---|---|
+| normal input | 0 % / 90 ms | 0 % / 90 ms | 0 % / 90 ms | 0.6 % / 109 ms |
+| together by cell | 0 % / 90 ms | 0 % / 90 ms | 0 % / 91 ms | 47 % / 135 ms |
+| 7-pull strings by cell | 0 % / 90 ms | 0 % / 90 ms | 0.3 % / 104 ms | 96 % / 741 ms |
+| all 64 at one instant | 0 % / 90 ms | 0 % / 97 ms | 94 % / 143 ms | 100 % / 241 ms |
+
+54. **The floor is about 20 Mbit/s of shared capacity.** At 20 Mbit/s and above every
+    workload passes, the 64-participant volley included; at 10 the squad volley still
+    passes; at 5 the channel is 89 % busy.
+55. **The radio's latency costs 13 ms of margin.** The two-erasure worst case moves from
+    77 ms on the ideal channel to 90 ms against the 100 ms limit.
+56. **The latency's tail, not its average, decides the result.** With an exponential
+    latency of the same 7 ms mean, 1 to 4 % of inputs are late under two erasures at every
+    rate up to 100 Mbit/s, for one cell or for eight: the third copy has about 10 ms to
+    spare. With no injected loss the tail costs up to 0.2 % at 20 Mbit/s and above.
+
+### A session tier and a change of cell (`tier_study.md`; ten 30 s seeds)
+
+Fast traffic (avatar state, urgent inputs, summaries, repair) stays inside the cell. A
+session tier carries what all 64 need at situational-awareness rates; here it is each
+participant's newest state, sent as a second emission to every participant (ruling A36).
+One participant changes cell mid-match (ruling A37).
+
+| session position rate | age on show, P95 | load per sender | channel busy at 20 / 10 Mbit/s |
+|---|---|---|---|
+| none | — | 69 kbit/s | 22 % / 45 % |
+| 1 Hz | 943 ms | 75 kbit/s | 24 % / 48 % |
+| 2 Hz | 503 ms | 77 kbit/s | 25 % / 50 % |
+| 5 Hz | 242 ms | 86 kbit/s | 27 % / 55 % |
+
+57. **The session tier is cheap at 20 Mbit/s.** No input is late at any session rate, with
+    or without two erasures. At 10 Mbit/s, squad strings under two erasures are already
+    0.6 % late and reach 4.2 % at a 5 Hz session rate.
+58. **A change of cell costs no input, given three rules.** In every configuration at
+    20 Mbit/s with bounded latency, none of the 750 to 1,571 inputs sent by or owed to the
+    mover around the move was late. The rules: an input belongs to the cell its owner was
+    in at onset, and every copy and repair goes there; the new cell takes the mover's first
+    summary as a floor and repairs nothing before it; the mover keeps hearing its old cell
+    for 250 ms after its departure is announced.
+59. **Each rule was needed.** Without the 250 ms the last inputs under way were lost to the
+    mover: up to 7 of 750 late. With the cell taken at readiness, 10 ms after onset, one
+    input straddled the switch: 7 of 1,569 late. Without the floor the new cell would
+    request the mover's whole history from its first summary.
+60. **The reserves cap the state a mover sends to its second cell.** State and control may
+    spend 82 kbit of the 200 (the urgent reserve and the repair share are held back), so the
+    second copy goes out at about 6.5 Hz with no session tier, 5.5 Hz at a 1 Hz session
+    rate and 2 Hz at 5 Hz, against 15 Hz in the first cell.
+
+Not modeled in Rev 8: markers, deletes and the session record on the session tier; the
+session layer of `ar_device` (leader, admission, catch-up), which still runs one cell;
+cells above 8; cells out of range of each other; the radio's own loss.
+
+Sources: StreamCaster MINI 5200 (SM5200) data sheet, Silvus Technologies; a 559-radio
+Silvus demonstration reported an average latency under 45 ms in a loaded network
+(https://defenseadvancement.com/news/silvus-demonstrates-large-scale-tactical-mesh-radio-network).
+
 ## 4. Requirement coverage
 
 | requirement | status in this simulator |
@@ -676,9 +790,9 @@ Each cell: no injected loss / **two erasures**; lean XML (section 3d) in parenth
 | NET-013 event retention | assessed (P0, dedup, revision checks) |
 | NET-014 authority | assessed (R1: tombstone, takeover) |
 | NET-015 bounded work | assessed for urgent, state, relay and dedup stores; durable transactions are not modeled |
-| NET-016 physical feasibility | F0 arithmetic only; the integrated RF and display mode is **not built**. Rev 6 adds an 802.11 access-point channel as a candidate medium, not the DDL |
+| NET-016 physical feasibility | F0 arithmetic only; the integrated RF and display mode is **not built**. Rev 6 adds an 802.11 access-point channel as a candidate medium, not the DDL; Rev 8 adds a MANET radio as a black box from its data sheet |
 | NET-017 complete denominator | assessed; every obligation is classified once |
-| NET-018 scaling | assessed: participants 2 to 192 on the ideal medium and the AP channel, both fan-outs (Rev 6) |
+| NET-018 scaling | assessed: participants 2 to 192 on the ideal medium and the AP channel, both fan-outs (Rev 6); 64 as eight cells on the ideal, AP and MANET channels (Rev 8) |
 
 ## 5. Modeling rulings made to run this (each can be overruled)
 
@@ -777,39 +891,78 @@ Each cell: no injected loss / **two erasures**; lean XML (section 3d) in parenth
   `wire=tak_lean align=1`; the knob defaults stay `wire=abstract align=0 channel=ideal`, so
   anchors 1 to 4 still check the abstract model. Making TAK the default would move them.
 
+- A33. **Cells** (Rev 8, `cells=<n>`, default off). Participants split into equal groups of
+  consecutive ids. Every cell shares the one channel; a frame occupies it for all, but is
+  delivered to, and owed to, the members of its group only. On the access point with
+  unicast conversion, the AP converts a group frame for that group's members only.
+- A34. **Input by cell** (`syncPhases=3`). Each cell's members share one input instant,
+  drawn per cell; every device keeps its own clock phases.
+- A35. **MANET radio as a black box** (`channel=manet`). Each frame waits a radio latency,
+  in order per sender, then takes its turn on one collision-free channel at `phyBps`. The
+  mean is the data sheet's 7 ms (`manetLatencyUs`); the shape is not in the data sheet, so
+  `manetTail=0` draws it uniform on 0 to twice the mean and `manetTail=1` exponential. One
+  hop; every cell in range of every other; no loss of the radio's own; no radio framing
+  charged to NET-002. None of this is a measured property of the radio.
+- A36. **Session tier** (`sessionHz`). At that rate each participant sends its newest state
+  as a second emission addressed to every participant, in the state class. Markers, deletes
+  and the session record, which belong on this tier, are not modeled.
+- A37. **Change of cell** (`moveAtS`, `moveOverlapMs`, default 2 s). Participant 0 moves
+  from cell 0 to cell 1. From the start it hears both cells and sends state to both, the
+  second copy as the ledger allows. Halfway through the overlap its inputs and summaries
+  switch to cell 1; the switch is timed, not triggered by the new cell hearing its summary.
+  At the end its departure is announced and cell 0 owes it nothing new; 250 ms later it
+  stops hearing cell 0.
+- A38. **The MANET channel is the operating channel** (Rev 8). Reference runs pass
+  `channel=manet phyBps=20000000`; the knob default stays `channel=ideal`, so the anchors
+  hold, as A32 did for the wire format.
+
 ## 6. Open items, priority order
 
-_Renumbered in Rev 6; Rev 5's item 4 (encoded-wire mode) is done._
+_Renumbered in Rev 8: items 1 to 4 are new; Rev 7's items follow as 5 to 17._
 
-1. **Choose the radio topology before anything else** (findings 36 to 41). Through a
+1. **Measure the radio** (findings 54 to 56, A35): the latency distribution under load,
+   the rate it gives multicast frames at 20, 10 and 5 MHz, how long a group join takes to
+   reach the mesh, and whether cells out of range reuse the channel. The two-erasure
+   result turns on the latency's tail.
+2. **Rule on the two tiers and build the session tier into the session layer** (findings
+   57 to 60, A36): what rides it (markers, deletes, the session record), at what position
+   rate, and whether one session leader publishes cell membership or each cell elects its
+   own.
+3. **Rule on who triggers a change of cell and on the cell-size ceiling** (A37): a leader's
+   reassignment or proximity; refuse a move into a full cell or let cells exceed 8. Cells
+   above 8 are not yet simulated.
+4. **Rule on the reserves during a move** (finding 60): accept a second-cell state rate of
+   2 to 6.5 Hz, or lend part of the repair share to a mover.
+5. **Access-point topology, if Wi-Fi returns** (findings 36 to 41; the MANET channel is the
+   operating channel from Rev 8). Through a
    standard access point the design carries 16 players only with normal input and no
    injected loss; the profile's two-erasure bound holds only with group frames converted
    to unicast, and only up to 14. Options to rule on: an AP that converts group frames to
    unicast (or offers 802.11aa groupcast with retries), a peer-to-peer link with no AP, or
    a looser loss bound for this medium.
-2. **Forbid power save during play** (finding 41): require a low-latency Wi-Fi lock on
+6. **Forbid power save during play** (finding 41): require a low-latency Wi-Fi lock on
    Android, find the iOS answer, and set a 20 TU beacon interval on the AP; otherwise one
    dozing phone makes every input late.
-3. **Rule on what NET-002 counts on Wi-Fi** (finding 43, A29): every retry, which no
+7. **Rule on what NET-002 counts on Wi-Fi** (finding 43, A29): every retry, which no
    application can bound in advance, or first attempts only, with retries counted as
    channel time.
-4. **Replace the alignment gains with a filter** (A23) and get qualified error figures for
+8. **Replace the alignment gains with a filter** (A23) and get qualified error figures for
    both positioning modes (A22).
-5. **Freeze multicast (common delivery) support** (findings 23, 24). With human-rate input
+9. **Freeze multicast (common delivery) support** (findings 23, 24). With human-rate input
    it decides whether 8 to 16 participants work at all; it also lets plain CoT XML stand.
-6. **Rule on the AR detail schema** (A18, A20, A32): Rev 7 carries the lean detail inside
+10. **Rule on the AR detail schema** (A18, A20, A32): Rev 7 carries the lean detail inside
    TAK v1's `xmlDetail`; rule on its names, integer times and the type catalog the profile
    owes, and on whether TAK v1 lean becomes the default (which moves the anchors).
-7. **Rule on the burst the design promises** (findings 23, 24, 40, 46): 7 inputs a second
+11. **Rule on the burst the design promises** (findings 23, 24, 40, 46): 7 inputs a second
    covers one finger at its maximum; 10 covers trained bursts, which lean TAK v1 carries
    on common delivery; on Wi-Fi the reserve must also cover retries.
-8. **Choose the control fixture rate against recovery time** (finding 15).
-9. **Decide the reservation rule.** Findings 1 and 2 say the profile's lending sentence
+12. **Choose the control fixture rate against recovery time** (finding 15).
+13. **Decide the reservation rule.** Findings 1 and 2 say the profile's lending sentence
    needs a standing reserve sized to a burst plus one copy set. Until that is ruled, every
    multi-participant result depends on a knob.
-10. **Integrated RF and display mode**: video bursts and receive-quiet windows gating peer
+14. **Integrated RF and display mode**: video bursts and receive-quiet windows gating peer
     frames. Needs architecture version 5, which was not in the package.
-11. **Run the `.bat` files on Windows** and confirm the anchors match.
-12. **Burst loss at a matched mean**, and blockage sweeps between two and three copy
+15. **Run the `.bat` files on Windows** and confirm the anchors match.
+16. **Burst loss at a matched mean**, and blockage sweeps between two and three copy
     periods, where the bounded claim ends.
-13. **Durable transactions and receipts** (section 04) are not modeled.
+17. **Durable transactions and receipts** (section 04) are not modeled.

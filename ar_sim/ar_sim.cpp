@@ -119,6 +119,14 @@ namespace
                   aResult.lateUrgentArrivals, aResult.urgentArrivals,
                   Percentile(aResult.stateAge, 0.50), Percentile(aResult.stateAge, 0.95), Percentile(aResult.stateAge, 1.00));
 
+      if (aConfig.mSessionMilliHz > 0 || aConfig.mMoveAtS > 0)
+      {
+         std::printf("tiers: sessionFrames %ld  sessionAge(P50/P95/max) %.1f/%.1f/%.1f ms  move owed %ld late %ld  stateCopies %ld  moverMaxRolling %lld bits\n",
+                     aResult.sessionFrames, Percentile(aResult.sessionAge, 0.50), Percentile(aResult.sessionAge, 0.95),
+                     Percentile(aResult.sessionAge, 1.00), aResult.moveOwed, aResult.moveLate, aResult.moveStateCopies,
+                     static_cast<long long>(aResult.moverMaxRolling));
+      }
+
       std::printf("integrity: dedupSuppressed %ld  revisionRejected %ld  staleStateRejected %ld  replayRejected %ld  unauthorizedRejected %ld"
                   "  resurrections %ld  unauthorizedApplied %ld  repair(requests/frames) %ld/%ld  recovery(max) %s ms  unrecovered %ld\n",
                   aResult.dedupSuppressed, aResult.revisionRejected, aResult.rollbackPrevented, aResult.replayRejected, aResult.unauthorizedRejected,

@@ -87,6 +87,9 @@ struct Frame
    double               mVel[3] = { 0.0, 0.0, 0.0 };
    int                  mCalSource = 0;
    int                  mCalReference = -1;
+   // Rev 8: cells and tiers
+   int                  mCell = 0;                   // the multicast group this emission is addressed to
+   bool                 mSession = false;            // session tier: every participant hears it
 };
 
 // A discrete event an owner produced.
@@ -100,6 +103,7 @@ struct EventRecord
    SimTime mInputTime;                               // physical onset
    SimTime mReadyTime;                               // ready for scheduling
    int     mFirstObligation;                         // index of its first obligation; -1 when unscored
+   int     mCell = 0;                                // Rev 8: the owner's cell at onset; every copy and repair goes there
    int     mJobsOutstanding;                         // urgent copy jobs not yet finished
    bool    mBlockArmed;                              // C0: its blockage window has started
    // Rev 6
@@ -125,6 +129,7 @@ struct UrgentJob
 // denominator (NET-017).
 struct Obligation
 {
+   int     mCell = 0;                                // Rev 8: the origin's cell at onset
    int64_t     mInputId;
    int         mOrigin;
    int         mRecipient;
@@ -165,6 +170,8 @@ struct RemoteOwner
    std::set<int64_t> mBeyond;                        // received sequences above mContig
    SimTime           mLastRequest = -1;              // last repair request
    SimTime           mGapSince = -1;                 // when a summary first showed a missing event
+   bool              mStateSession = false;          // Rev 8: the state on show came by the session tier
+   bool              mJoined = true;                 // Rev 8: false until this owner's first summary is heard; history before it is not repaired
    int               mStateRevision = 0;             // newest state revision published
    SimTime           mStateSample = -1;
    SimTime           mStateArrival = -1;
@@ -202,6 +209,12 @@ struct Node
    SimTime                    mDisplayPhase;
    SimTime                    mEncoderFreeAt;        // serial encoder
    int64_t                    mLastEncodeKey;        // content last encoded, for sharedEncode
+   int                        mCell = 0;             // Rev 8: the cell this node sends inputs to
+   int                        mSecondCell = -1;      // Rev 8: a second cell it hears and sends state to during a move
+   bool                       mSecondOwed = false;   // Rev 8: that cell's inputs are owed to it (false once its departure is announced)
+   bool                       mSessionPending = false;
+   SimTime                    mLastStateSample = 0;
+   SimTime                    mManetReady = 0;       // Rev 8: when this node's last frame left the radio's latency stage
    SimTime                    mLastEncodeStart;      // when that encoding started
    std::vector<SimTime>       mControlLastSent;      // per fixture slot: last control fixture admitted
    std::vector<SimTime>       mRepairLastSent;       // per fixture slot: last repair fixture admitted
@@ -261,6 +274,9 @@ struct RunResult
    long repairRequests = 0, repairFrames = 0, unrecovered = 0;
    SimTime recoveryMax = -1;
    std::vector<SimTime> stateAge;
+   std::vector<SimTime> sessionAge;                  // Rev 8: age of the session-tier position on show
+   long sessionFrames = 0, moveOwed = 0, moveLate = 0, moveStateCopies = 0;
+   int64_t moverMaxRolling = 0;
    long urgentHighEvents = 0, macHigh = 0, forwardHigh = 0, relayDropped = 0;
    int64_t urgentHighBytes = 0;
    bool servicePass = false, profilePass = false, conditionalPass = false;
@@ -348,6 +364,8 @@ private:
       static constexpr int cWIFI_ARB    = 9;         // Rev 6: a backoff may end now
       static constexpr int cWIFI_END    = 10;        // Rev 6: the channel goes idle
       static constexpr int cWIFI_BEACON = 11;        // Rev 6: target beacon transmission time
+      static constexpr int cMANET_READY = 12;
+      static constexpr int cMOVE        = 13;        // Rev 8: a step of participant 0's cell change        // Rev 8: the radio's latency has passed; the frame may take the channel
    };
 
    // Portable uniform draws: the standard distributions differ between compilers,
@@ -375,6 +393,11 @@ private:
    void FinishJob(Node& aNode, int aEvent);
    Frame NewFrame(const Node& aNode, int aClass, int aOp, int aRecipient, int64_t aBits) const;
    int  NextHop(const Frame& aFrame) const;
+   int  CellSize() const;                          // participants per cell; all of them when cells are off
+   int  CellOf(const Frame& aFrame) const;         // the group an emission is addressed to
+   bool Hears(const Frame& aFrame, int aRecipient) const;
+   int  ObligationCount(int aFirst) const;
+   int  ObligationFor(int aFirst, int aRecipient) const;
    const char* LossReason(const Frame& aFrame, int aRecipient);
 
    // Rev 6: encoded wire and alignment

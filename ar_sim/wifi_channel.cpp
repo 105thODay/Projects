@@ -195,7 +195,7 @@ void Simulation::WifiFail(int aStation, int aAc, bool aInternal)
    if (job.mTo == cGROUP)
    {
       mResult.wifiGroupLost += 1;
-      const long recipients = static_cast<long>(mNodes.size()) - 1;
+      const long recipients = static_cast<long>(CellSize()) - 1;
       mResult.deliveries     += recipients;
       mResult.deliveriesLost += recipients;
       queue.mJobs.pop_front();
@@ -428,7 +428,7 @@ void Simulation::OnWifiEnd(int aGeneration)
       {
          for (const Node& node : mNodes)
          {
-            if (node.mId != job.mFrame.mSender)
+            if (node.mId != job.mFrame.mSender && Hears(job.mFrame, node.mId))
             {
                Deliver(job.mFrame, node.mId, arrival, recipients, drops);
             }
@@ -476,7 +476,9 @@ void Simulation::WifiRelay(Frame aFrame, SimTime /*aArrival*/)
    }
    for (const Node& node : mNodes)
    {
-      const bool addressed = (aFrame.mNextHop < 0) ? (node.mId != aFrame.mSender) : (node.mId == aFrame.mNextHop);
+      // With cells the AP converts a group frame for the group's members only (it snoops membership).
+      const bool addressed = (aFrame.mNextHop < 0) ? (node.mId != aFrame.mSender && Hears(aFrame, node.mId))
+                                                    : (node.mId == aFrame.mNextHop);
       if (!addressed)
       {
          continue;

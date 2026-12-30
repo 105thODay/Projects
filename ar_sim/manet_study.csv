@@ -1,0 +1,193 @@
+layout,workload,rate_mbps,tail,case,passed,owed,late,late_pct,p99_ms,worst_ms,busy
+"one cell of 8, alone",normal,100,uniform 0 to 14 ms,no injected loss,True,3969,0,0.0,66.026,66.814,0.56
+"one cell of 8, alone",normal,50,uniform 0 to 14 ms,no injected loss,True,3969,0,0.0,65.727,66.814,1.12
+"one cell of 8, alone",normal,20,uniform 0 to 14 ms,no injected loss,True,3969,0,0.0,66.1,66.702,2.79
+"one cell of 8, alone",normal,10,uniform 0 to 14 ms,no injected loss,True,3969,0,0.0,67.017,67.518,5.6
+"one cell of 8, alone",normal,5,uniform 0 to 14 ms,no injected loss,True,3969,0,0.0,66.53,67.856,11.18
+"one cell of 8, alone",normal,2,uniform 0 to 14 ms,no injected loss,True,3969,0,0.0,69.326,70.359,27.95
+"one cell of 8, alone",together by cell,100,uniform 0 to 14 ms,no injected loss,True,4032,0,0.0,66.186,66.243,0.56
+"one cell of 8, alone",together by cell,50,uniform 0 to 14 ms,no injected loss,True,4032,0,0.0,66.282,66.363,1.12
+"one cell of 8, alone",together by cell,20,uniform 0 to 14 ms,no injected loss,True,4032,0,0.0,66.259,66.557,2.8
+"one cell of 8, alone",together by cell,10,uniform 0 to 14 ms,no injected loss,True,4032,0,0.0,66.321,66.669,5.61
+"one cell of 8, alone",together by cell,5,uniform 0 to 14 ms,no injected loss,True,4032,0,0.0,67.691,68.611,11.19
+"one cell of 8, alone",together by cell,2,uniform 0 to 14 ms,no injected loss,True,4032,0,0.0,77.798,80.205,27.96
+"one cell of 8, alone",strings by cell,100,uniform 0 to 14 ms,no injected loss,True,4704,0,0.0,66.006,67.125,0.57
+"one cell of 8, alone",strings by cell,50,uniform 0 to 14 ms,no injected loss,True,4704,0,0.0,66.018,66.986,1.15
+"one cell of 8, alone",strings by cell,20,uniform 0 to 14 ms,no injected loss,True,4704,0,0.0,66.416,66.807,2.89
+"one cell of 8, alone",strings by cell,10,uniform 0 to 14 ms,no injected loss,True,4704,0,0.0,66.506,67.419,5.75
+"one cell of 8, alone",strings by cell,5,uniform 0 to 14 ms,no injected loss,True,4704,0,0.0,67.421,69.389,11.49
+"one cell of 8, alone",strings by cell,2,uniform 0 to 14 ms,no injected loss,True,4704,0,0.0,80.926,81.586,28.73
+"one cell of 8, alone",all fire at one instant,100,uniform 0 to 14 ms,no injected loss,True,4032,0,0.0,66.8,67.028,0.56
+"one cell of 8, alone",all fire at one instant,50,uniform 0 to 14 ms,no injected loss,True,4032,0,0.0,66.84,67.068,1.12
+"one cell of 8, alone",all fire at one instant,20,uniform 0 to 14 ms,no injected loss,True,4032,0,0.0,66.757,67.044,2.81
+"one cell of 8, alone",all fire at one instant,10,uniform 0 to 14 ms,no injected loss,True,4032,0,0.0,67.107,67.41,5.59
+"one cell of 8, alone",all fire at one instant,5,uniform 0 to 14 ms,no injected loss,True,4032,0,0.0,68.335,69.044,11.23
+"one cell of 8, alone",all fire at one instant,2,uniform 0 to 14 ms,no injected loss,True,4032,0,0.0,82.158,86.887,28.02
+"8 cells of 8, one channel",normal,100,uniform 0 to 14 ms,no injected loss,True,32844,0,0.0,66.234,67.444,4.46
+"8 cells of 8, one channel",normal,50,uniform 0 to 14 ms,no injected loss,True,32844,0,0.0,66.181,67.525,8.91
+"8 cells of 8, one channel",normal,20,uniform 0 to 14 ms,no injected loss,True,32844,0,0.0,66.45,67.556,22.28
+"8 cells of 8, one channel",normal,10,uniform 0 to 14 ms,no injected loss,True,32844,0,0.0,66.675,68.136,44.48
+"8 cells of 8, one channel",normal,5,uniform 0 to 14 ms,no injected loss,True,32844,0,0.0,75.891,87.567,89.07
+"8 cells of 8, one channel",normal,2,uniform 0 to 14 ms,no injected loss,False,32844,32844,100.0,3365.83,3374.762,99.97
+"8 cells of 8, one channel",together by cell,100,uniform 0 to 14 ms,no injected loss,True,32256,0,0.0,65.967,67.616,4.44
+"8 cells of 8, one channel",together by cell,50,uniform 0 to 14 ms,no injected loss,True,32256,0,0.0,66.281,67.395,8.87
+"8 cells of 8, one channel",together by cell,20,uniform 0 to 14 ms,no injected loss,True,32256,0,0.0,66.348,67.538,22.14
+"8 cells of 8, one channel",together by cell,10,uniform 0 to 14 ms,no injected loss,True,32256,0,0.0,67.162,70.68,44.34
+"8 cells of 8, one channel",together by cell,5,uniform 0 to 14 ms,no injected loss,False,32256,203,0.6293402777777778,101.977,105.43,88.79
+"8 cells of 8, one channel",together by cell,2,uniform 0 to 14 ms,no injected loss,False,32256,32256,100.0,3313.342,3339.376,99.96
+"8 cells of 8, one channel",strings by cell,100,uniform 0 to 14 ms,no injected loss,True,37632,0,0.0,66.311,67.369,4.54
+"8 cells of 8, one channel",strings by cell,50,uniform 0 to 14 ms,no injected loss,True,37632,0,0.0,65.92,67.574,9.07
+"8 cells of 8, one channel",strings by cell,20,uniform 0 to 14 ms,no injected loss,True,37632,0,0.0,66.443,67.789,22.68
+"8 cells of 8, one channel",strings by cell,10,uniform 0 to 14 ms,no injected loss,True,37632,0,0.0,74.23,80.633,45.38
+"8 cells of 8, one channel",strings by cell,5,uniform 0 to 14 ms,no injected loss,False,37632,33250,88.35565476190476,689.009,705.286,87.99
+"8 cells of 8, one channel",strings by cell,2,uniform 0 to 14 ms,no injected loss,False,37632,37632,100.0,4252.231,4294.569,99.96
+"8 cells of 8, one channel",all fire at one instant,100,uniform 0 to 14 ms,no injected loss,True,32256,0,0.0,66.364,67.498,4.44
+"8 cells of 8, one channel",all fire at one instant,50,uniform 0 to 14 ms,no injected loss,True,32256,0,0.0,66.335,67.442,8.87
+"8 cells of 8, one channel",all fire at one instant,20,uniform 0 to 14 ms,no injected loss,True,32256,0,0.0,71.716,74.193,22.18
+"8 cells of 8, one channel",all fire at one instant,10,uniform 0 to 14 ms,no injected loss,False,32256,7,0.021701388888888888,92.247,100.111,44.3
+"8 cells of 8, one channel",all fire at one instant,5,uniform 0 to 14 ms,no injected loss,False,32256,7546,23.39409722222222,138.345,149.891,88.63
+"8 cells of 8, one channel",all fire at one instant,2,uniform 0 to 14 ms,no injected loss,False,32256,32256,100.0,3328.395,3370.853,99.97
+"one cell of 8, alone",normal,100,uniform 0 to 14 ms,two erasures,True,3969,0,0.0,88.289,88.444,0.56
+"one cell of 8, alone",normal,50,uniform 0 to 14 ms,two erasures,True,3969,0,0.0,88.108,88.785,1.12
+"one cell of 8, alone",normal,20,uniform 0 to 14 ms,two erasures,True,3969,0,0.0,87.937,88.892,2.79
+"one cell of 8, alone",normal,10,uniform 0 to 14 ms,two erasures,True,3969,0,0.0,88.638,89.14,5.6
+"one cell of 8, alone",normal,5,uniform 0 to 14 ms,two erasures,True,3969,0,0.0,88.674,89.538,11.18
+"one cell of 8, alone",normal,2,uniform 0 to 14 ms,two erasures,True,3969,0,0.0,91.326,92.116,27.95
+"one cell of 8, alone",together by cell,100,uniform 0 to 14 ms,two erasures,True,4032,0,0.0,88.311,88.318,0.56
+"one cell of 8, alone",together by cell,50,uniform 0 to 14 ms,two erasures,True,4032,0,0.0,88.156,88.358,1.12
+"one cell of 8, alone",together by cell,20,uniform 0 to 14 ms,two erasures,True,4032,0,0.0,88.47,88.478,2.8
+"one cell of 8, alone",together by cell,10,uniform 0 to 14 ms,two erasures,True,4032,0,0.0,88.125,88.752,5.61
+"one cell of 8, alone",together by cell,5,uniform 0 to 14 ms,two erasures,True,4032,0,0.0,88.881,89.075,11.19
+"one cell of 8, alone",together by cell,2,uniform 0 to 14 ms,two erasures,False,4032,1141,28.29861111111111,110.87,111.966,27.96
+"one cell of 8, alone",strings by cell,100,uniform 0 to 14 ms,two erasures,True,4704,0,0.0,88.068,89.397,0.57
+"one cell of 8, alone",strings by cell,50,uniform 0 to 14 ms,two erasures,True,4704,0,0.0,88.398,89.178,1.15
+"one cell of 8, alone",strings by cell,20,uniform 0 to 14 ms,two erasures,True,4704,0,0.0,87.639,89.357,2.89
+"one cell of 8, alone",strings by cell,10,uniform 0 to 14 ms,two erasures,True,4704,0,0.0,89.094,89.652,5.75
+"one cell of 8, alone",strings by cell,5,uniform 0 to 14 ms,two erasures,True,4704,0,0.0,89.671,91.119,11.49
+"one cell of 8, alone",strings by cell,2,uniform 0 to 14 ms,two erasures,False,4704,1596,33.92857142857143,110.14,111.015,28.73
+"one cell of 8, alone",all fire at one instant,100,uniform 0 to 14 ms,two erasures,True,4032,0,0.0,89.402,89.419,0.56
+"one cell of 8, alone",all fire at one instant,50,uniform 0 to 14 ms,two erasures,True,4032,0,0.0,89.442,89.459,1.12
+"one cell of 8, alone",all fire at one instant,20,uniform 0 to 14 ms,two erasures,True,4032,0,0.0,89.089,89.561,2.81
+"one cell of 8, alone",all fire at one instant,10,uniform 0 to 14 ms,two erasures,True,4032,0,0.0,89.055,89.761,5.59
+"one cell of 8, alone",all fire at one instant,5,uniform 0 to 14 ms,two erasures,True,4032,0,0.0,90.16,90.334,11.23
+"one cell of 8, alone",all fire at one instant,2,uniform 0 to 14 ms,two erasures,False,4032,1561,38.71527777777778,111.84,113.852,28.02
+"8 cells of 8, one channel",normal,100,uniform 0 to 14 ms,two erasures,True,32844,0,0.0,88.232,89.666,4.46
+"8 cells of 8, one channel",normal,50,uniform 0 to 14 ms,two erasures,True,32844,0,0.0,88.36,89.675,8.91
+"8 cells of 8, one channel",normal,20,uniform 0 to 14 ms,two erasures,True,32844,0,0.0,87.982,89.785,22.28
+"8 cells of 8, one channel",normal,10,uniform 0 to 14 ms,two erasures,True,32844,0,0.0,88.666,90.12,44.48
+"8 cells of 8, one channel",normal,5,uniform 0 to 14 ms,two erasures,False,32844,203,0.618073316283035,102.221,108.516,89.07
+"8 cells of 8, one channel",normal,2,uniform 0 to 14 ms,two erasures,False,32844,32844,100.0,3392.572,3533.031,99.98
+"8 cells of 8, one channel",together by cell,100,uniform 0 to 14 ms,two erasures,True,32256,0,0.0,88.381,89.569,4.44
+"8 cells of 8, one channel",together by cell,50,uniform 0 to 14 ms,two erasures,True,32256,0,0.0,88.363,89.677,8.87
+"8 cells of 8, one channel",together by cell,20,uniform 0 to 14 ms,two erasures,True,32256,0,0.0,88.452,89.89,22.14
+"8 cells of 8, one channel",together by cell,10,uniform 0 to 14 ms,two erasures,True,32256,0,0.0,89.002,91.191,44.34
+"8 cells of 8, one channel",together by cell,5,uniform 0 to 14 ms,two erasures,False,32256,15015,46.549479166666664,130.208,135.049,88.73
+"8 cells of 8, one channel",together by cell,2,uniform 0 to 14 ms,two erasures,False,32256,32256,100.0,3363.295,3388.643,99.96
+"8 cells of 8, one channel",strings by cell,100,uniform 0 to 14 ms,two erasures,True,37632,0,0.0,88.354,89.75,4.54
+"8 cells of 8, one channel",strings by cell,50,uniform 0 to 14 ms,two erasures,True,37632,0,0.0,88.263,89.857,9.07
+"8 cells of 8, one channel",strings by cell,20,uniform 0 to 14 ms,two erasures,True,37632,0,0.0,88.226,89.914,22.68
+"8 cells of 8, one channel",strings by cell,10,uniform 0 to 14 ms,two erasures,False,37632,105,0.27901785714285715,99.521,103.516,45.38
+"8 cells of 8, one channel",strings by cell,5,uniform 0 to 14 ms,two erasures,False,37632,36211,96.22395833333333,725.079,740.772,87.92
+"8 cells of 8, one channel",strings by cell,2,uniform 0 to 14 ms,two erasures,False,37632,37632,100.0,4320.008,4350.266,99.97
+"8 cells of 8, one channel",all fire at one instant,100,uniform 0 to 14 ms,two erasures,True,32256,0,0.0,88.667,89.59,4.44
+"8 cells of 8, one channel",all fire at one instant,50,uniform 0 to 14 ms,two erasures,True,32256,0,0.0,88.4,89.747,8.87
+"8 cells of 8, one channel",all fire at one instant,20,uniform 0 to 14 ms,two erasures,True,32256,0,0.0,96.611,97.375,22.18
+"8 cells of 8, one channel",all fire at one instant,10,uniform 0 to 14 ms,two erasures,False,32256,30373,94.16232638888889,141.345,143.24,44.29
+"8 cells of 8, one channel",all fire at one instant,5,uniform 0 to 14 ms,two erasures,False,32256,32256,100.0,237.048,240.941,88.68
+"8 cells of 8, one channel",all fire at one instant,2,uniform 0 to 14 ms,two erasures,False,32256,32256,100.0,3560.711,3584.763,99.97
+"one cell of 8, alone",normal,100,"exponential, mean 7 ms",no injected loss,True,3969,0,0.0,79.692,86.275,0.56
+"one cell of 8, alone",normal,50,"exponential, mean 7 ms",no injected loss,True,3969,0,0.0,82.898,89.188,1.12
+"one cell of 8, alone",normal,20,"exponential, mean 7 ms",no injected loss,True,3969,0,0.0,90.051,96.986,2.79
+"one cell of 8, alone",normal,10,"exponential, mean 7 ms",no injected loss,True,3969,0,0.0,85.749,90.251,5.6
+"one cell of 8, alone",normal,5,"exponential, mean 7 ms",no injected loss,True,3969,0,0.0,80.422,92.927,11.18
+"one cell of 8, alone",normal,2,"exponential, mean 7 ms",no injected loss,True,3969,0,0.0,94.63,97.375,27.98
+"one cell of 8, alone",together by cell,100,"exponential, mean 7 ms",no injected loss,True,4032,0,0.0,91.064,99.061,0.56
+"one cell of 8, alone",together by cell,50,"exponential, mean 7 ms",no injected loss,True,4032,0,0.0,90.822,99.1,1.12
+"one cell of 8, alone",together by cell,20,"exponential, mean 7 ms",no injected loss,True,4032,0,0.0,91.224,94.858,2.8
+"one cell of 8, alone",together by cell,10,"exponential, mean 7 ms",no injected loss,True,4032,0,0.0,89.479,94.498,5.58
+"one cell of 8, alone",together by cell,5,"exponential, mean 7 ms",no injected loss,False,4032,7,0.1736111111111111,91.974,105.025,11.18
+"one cell of 8, alone",together by cell,2,"exponential, mean 7 ms",no injected loss,False,4032,42,1.0416666666666667,104.661,106.253,27.93
+"one cell of 8, alone",strings by cell,100,"exponential, mean 7 ms",no injected loss,True,4704,0,0.0,80.96,86.455,0.57
+"one cell of 8, alone",strings by cell,50,"exponential, mean 7 ms",no injected loss,True,4704,0,0.0,82.717,86.975,1.15
+"one cell of 8, alone",strings by cell,20,"exponential, mean 7 ms",no injected loss,True,4704,0,0.0,81.075,91.056,2.87
+"one cell of 8, alone",strings by cell,10,"exponential, mean 7 ms",no injected loss,True,4704,0,0.0,81.756,87.479,5.73
+"one cell of 8, alone",strings by cell,5,"exponential, mean 7 ms",no injected loss,True,4704,0,0.0,83.785,95.701,11.45
+"one cell of 8, alone",strings by cell,2,"exponential, mean 7 ms",no injected loss,False,4704,42,0.8928571428571429,102.369,108.181,28.63
+"one cell of 8, alone",all fire at one instant,100,"exponential, mean 7 ms",no injected loss,False,4032,7,0.1736111111111111,83.506,100.296,0.56
+"one cell of 8, alone",all fire at one instant,50,"exponential, mean 7 ms",no injected loss,False,4032,7,0.1736111111111111,83.289,100.336,1.13
+"one cell of 8, alone",all fire at one instant,20,"exponential, mean 7 ms",no injected loss,True,4032,0,0.0,83.155,88.007,2.79
+"one cell of 8, alone",all fire at one instant,10,"exponential, mean 7 ms",no injected loss,True,4032,0,0.0,88.004,98.084,5.59
+"one cell of 8, alone",all fire at one instant,5,"exponential, mean 7 ms",no injected loss,False,4032,14,0.3472222222222222,92.041,115.195,11.2
+"one cell of 8, alone",all fire at one instant,2,"exponential, mean 7 ms",no injected loss,False,4032,28,0.6944444444444444,101.782,106.438,28.1
+"8 cells of 8, one channel",normal,100,"exponential, mean 7 ms",no injected loss,False,32844,14,0.042625745950554135,80.862,111.852,4.45
+"8 cells of 8, one channel",normal,50,"exponential, mean 7 ms",no injected loss,False,32844,21,0.0639386189258312,83.931,111.836,8.91
+"8 cells of 8, one channel",normal,20,"exponential, mean 7 ms",no injected loss,False,32844,21,0.0639386189258312,83.135,110.005,22.26
+"8 cells of 8, one channel",normal,10,"exponential, mean 7 ms",no injected loss,False,32844,14,0.042625745950554135,81.832,122.663,44.5
+"8 cells of 8, one channel",normal,5,"exponential, mean 7 ms",no injected loss,False,32844,42,0.1278772378516624,88.588,125.919,89.07
+"8 cells of 8, one channel",normal,2,"exponential, mean 7 ms",no injected loss,False,32844,32844,100.0,3369.189,3386.457,99.98
+"8 cells of 8, one channel",together by cell,100,"exponential, mean 7 ms",no injected loss,False,32256,21,0.06510416666666667,81.514,130.467,4.44
+"8 cells of 8, one channel",together by cell,50,"exponential, mean 7 ms",no injected loss,False,32256,14,0.043402777777777776,82.719,103.026,8.87
+"8 cells of 8, one channel",together by cell,20,"exponential, mean 7 ms",no injected loss,False,32256,21,0.06510416666666667,82.487,105.73,22.13
+"8 cells of 8, one channel",together by cell,10,"exponential, mean 7 ms",no injected loss,False,32256,7,0.021701388888888888,81.87,104.647,44.32
+"8 cells of 8, one channel",together by cell,5,"exponential, mean 7 ms",no injected loss,False,32256,847,2.6258680555555554,109.353,129.734,88.51
+"8 cells of 8, one channel",together by cell,2,"exponential, mean 7 ms",no injected loss,False,32256,32256,100.0,3310.423,3388.55,99.97
+"8 cells of 8, one channel",strings by cell,100,"exponential, mean 7 ms",no injected loss,False,37632,35,0.09300595238095238,80.68,121.741,4.54
+"8 cells of 8, one channel",strings by cell,50,"exponential, mean 7 ms",no injected loss,False,37632,63,0.16741071428571427,84.202,128.181,9.07
+"8 cells of 8, one channel",strings by cell,20,"exponential, mean 7 ms",no injected loss,False,37632,28,0.0744047619047619,83.218,129.584,22.68
+"8 cells of 8, one channel",strings by cell,10,"exponential, mean 7 ms",no injected loss,False,37632,7,0.018601190476190476,86.172,101.949,45.33
+"8 cells of 8, one channel",strings by cell,5,"exponential, mean 7 ms",no injected loss,False,37632,33327,88.56026785714286,690.085,737.322,87.82
+"8 cells of 8, one channel",strings by cell,2,"exponential, mean 7 ms",no injected loss,False,37632,37632,100.0,4263.073,4324.599,99.97
+"8 cells of 8, one channel",all fire at one instant,100,"exponential, mean 7 ms",no injected loss,False,32256,63,0.1953125,85.681,119.576,4.44
+"8 cells of 8, one channel",all fire at one instant,50,"exponential, mean 7 ms",no injected loss,False,32256,56,0.1736111111111111,83.793,117.491,8.87
+"8 cells of 8, one channel",all fire at one instant,20,"exponential, mean 7 ms",no injected loss,False,32256,35,0.10850694444444445,90.28,118.233,22.15
+"8 cells of 8, one channel",all fire at one instant,10,"exponential, mean 7 ms",no injected loss,False,32256,1666,5.164930555555555,130.908,149.803,44.28
+"8 cells of 8, one channel",all fire at one instant,5,"exponential, mean 7 ms",no injected loss,False,32256,7959,24.674479166666668,215.46,261.458,88.56
+"8 cells of 8, one channel",all fire at one instant,2,"exponential, mean 7 ms",no injected loss,False,32256,32256,100.0,3388.296,3564.848,99.97
+"one cell of 8, alone",normal,100,"exponential, mean 7 ms",two erasures,False,3969,63,1.5873015873015872,105.688,113.159,0.56
+"one cell of 8, alone",normal,50,"exponential, mean 7 ms",two erasures,False,3969,28,0.7054673721340388,100.491,109.522,1.12
+"one cell of 8, alone",normal,20,"exponential, mean 7 ms",two erasures,False,3969,42,1.0582010582010581,101.65,112.254,2.79
+"one cell of 8, alone",normal,10,"exponential, mean 7 ms",two erasures,False,3969,77,1.9400352733686066,101.465,104.35,5.6
+"one cell of 8, alone",normal,5,"exponential, mean 7 ms",two erasures,False,3969,91,2.292768959435626,109.356,124.277,11.18
+"one cell of 8, alone",normal,2,"exponential, mean 7 ms",two erasures,False,3969,147,3.7037037037037037,114.018,124.22,27.98
+"one cell of 8, alone",together by cell,100,"exponential, mean 7 ms",two erasures,False,4032,49,1.2152777777777777,105.212,109.149,0.56
+"one cell of 8, alone",together by cell,50,"exponential, mean 7 ms",two erasures,False,4032,70,1.7361111111111112,103.595,110.976,1.12
+"one cell of 8, alone",together by cell,20,"exponential, mean 7 ms",two erasures,False,4032,63,1.5625,112.167,121.489,2.8
+"one cell of 8, alone",together by cell,10,"exponential, mean 7 ms",two erasures,False,4032,112,2.7777777777777777,116.766,118.858,5.58
+"one cell of 8, alone",together by cell,5,"exponential, mean 7 ms",two erasures,False,4032,105,2.6041666666666665,107.808,119.312,11.18
+"one cell of 8, alone",together by cell,2,"exponential, mean 7 ms",two erasures,False,4032,1036,25.694444444444443,115.863,120.078,27.93
+"one cell of 8, alone",strings by cell,100,"exponential, mean 7 ms",two erasures,False,4704,119,2.5297619047619047,108.534,124.293,0.57
+"one cell of 8, alone",strings by cell,50,"exponential, mean 7 ms",two erasures,False,4704,105,2.232142857142857,108.082,123.72,1.15
+"one cell of 8, alone",strings by cell,20,"exponential, mean 7 ms",two erasures,False,4704,105,2.232142857142857,103.69,115.379,2.87
+"one cell of 8, alone",strings by cell,10,"exponential, mean 7 ms",two erasures,False,4704,126,2.6785714285714284,107.91,115.941,5.73
+"one cell of 8, alone",strings by cell,5,"exponential, mean 7 ms",two erasures,False,4704,154,3.2738095238095237,110.259,123.999,11.45
+"one cell of 8, alone",strings by cell,2,"exponential, mean 7 ms",two erasures,False,4704,1365,29.017857142857142,116.475,119.845,28.63
+"one cell of 8, alone",all fire at one instant,100,"exponential, mean 7 ms",two erasures,False,4032,112,2.7777777777777777,113.437,119.839,0.56
+"one cell of 8, alone",all fire at one instant,50,"exponential, mean 7 ms",two erasures,False,4032,112,2.7777777777777777,110.239,121.03,1.13
+"one cell of 8, alone",all fire at one instant,20,"exponential, mean 7 ms",two erasures,False,4032,84,2.0833333333333335,118.195,122.201,2.79
+"one cell of 8, alone",all fire at one instant,10,"exponential, mean 7 ms",two erasures,False,4032,112,2.7777777777777777,120.603,129.865,5.59
+"one cell of 8, alone",all fire at one instant,5,"exponential, mean 7 ms",two erasures,False,4032,154,3.8194444444444446,116.795,121.193,11.2
+"one cell of 8, alone",all fire at one instant,2,"exponential, mean 7 ms",two erasures,False,4032,1218,30.208333333333332,117.007,119.802,28.1
+"8 cells of 8, one channel",normal,100,"exponential, mean 7 ms",two erasures,False,32844,644,1.9607843137254901,107.808,147.546,4.45
+"8 cells of 8, one channel",normal,50,"exponential, mean 7 ms",two erasures,False,32844,686,2.0886615515771525,106.122,128.817,8.91
+"8 cells of 8, one channel",normal,20,"exponential, mean 7 ms",two erasures,False,32844,581,1.7689684569479966,104.441,133.617,22.26
+"8 cells of 8, one channel",normal,10,"exponential, mean 7 ms",two erasures,False,32844,742,2.259164535379369,106.636,128.487,44.5
+"8 cells of 8, one channel",normal,5,"exponential, mean 7 ms",two erasures,False,32844,1582,4.816709292412617,112.857,137.06,89.07
+"8 cells of 8, one channel",normal,2,"exponential, mean 7 ms",two erasures,False,32844,32844,100.0,3396.466,3469.57,99.98
+"8 cells of 8, one channel",together by cell,100,"exponential, mean 7 ms",two erasures,False,32256,693,2.1484375,105.208,140.034,4.44
+"8 cells of 8, one channel",together by cell,50,"exponential, mean 7 ms",two erasures,False,32256,693,2.1484375,105.149,130.853,8.87
+"8 cells of 8, one channel",together by cell,20,"exponential, mean 7 ms",two erasures,False,32256,728,2.2569444444444446,106.878,126.323,22.13
+"8 cells of 8, one channel",together by cell,10,"exponential, mean 7 ms",two erasures,False,32256,721,2.2352430555555554,106.392,132.34,44.32
+"8 cells of 8, one channel",together by cell,5,"exponential, mean 7 ms",two erasures,False,32256,15085,46.76649305555556,136.626,170.834,88.59
+"8 cells of 8, one channel",together by cell,2,"exponential, mean 7 ms",two erasures,False,32256,32256,100.0,3358.082,3396.254,99.97
+"8 cells of 8, one channel",strings by cell,100,"exponential, mean 7 ms",two erasures,False,37632,847,2.2507440476190474,105.679,134.823,4.54
+"8 cells of 8, one channel",strings by cell,50,"exponential, mean 7 ms",two erasures,False,37632,728,1.9345238095238095,105.282,128.342,9.07
+"8 cells of 8, one channel",strings by cell,20,"exponential, mean 7 ms",two erasures,False,37632,812,2.1577380952380953,106.011,136.617,22.68
+"8 cells of 8, one channel",strings by cell,10,"exponential, mean 7 ms",two erasures,False,37632,1239,3.2924107142857144,108.503,142.564,45.33
+"8 cells of 8, one channel",strings by cell,5,"exponential, mean 7 ms",two erasures,False,37632,36183,96.14955357142857,724.86,761.086,87.83
+"8 cells of 8, one channel",strings by cell,2,"exponential, mean 7 ms",two erasures,False,37632,37632,100.0,4318.631,4369.419,99.97
+"8 cells of 8, one channel",all fire at one instant,100,"exponential, mean 7 ms",two erasures,False,32256,707,2.1918402777777777,105.25,124.116,4.44
+"8 cells of 8, one channel",all fire at one instant,50,"exponential, mean 7 ms",two erasures,False,32256,763,2.365451388888889,105.977,127.752,8.87
+"8 cells of 8, one channel",all fire at one instant,20,"exponential, mean 7 ms",two erasures,False,32256,700,2.170138888888889,105.525,133.985,22.15
+"8 cells of 8, one channel",all fire at one instant,10,"exponential, mean 7 ms",two erasures,False,32256,28434,88.15104166666667,147.955,165.811,44.28
+"8 cells of 8, one channel",all fire at one instant,5,"exponential, mean 7 ms",two erasures,False,32256,32256,100.0,252.971,276.223,88.62
+"8 cells of 8, one channel",all fire at one instant,2,"exponential, mean 7 ms",two erasures,False,32256,32256,100.0,3566.384,3617.108,99.97

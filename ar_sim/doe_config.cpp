@@ -40,6 +40,11 @@ namespace
       { "urgentBits",         &DoeConfig::mUrgentBits },
       { "controlBits",        &DoeConfig::mControlBits },
       { "repairBits",         &DoeConfig::mRepairBits },
+      { "cells",              &DoeConfig::mCells },
+      { "moveAtS",            &DoeConfig::mMoveAtS },
+      { "moveOverlapMs",      &DoeConfig::mMoveOverlapMs },
+      { "manetLatencyUs",     &DoeConfig::mManetLatencyUs },
+      { "manetTail",          &DoeConfig::mManetTail },
       { "hops",               &DoeConfig::mHops },
       { "fixturesPerRecipient", &DoeConfig::mFixturesPerRecipient },
       { "sharedEncode",       &DoeConfig::mSharedEncode },
@@ -92,6 +97,7 @@ namespace
       { "stateHz",            &DoeConfig::mStateMilliHz },
       { "controlHz",          &DoeConfig::mControlMilliHz },
       { "repairHz",           &DoeConfig::mRepairMilliHz },
+      { "sessionHz",          &DoeConfig::mSessionMilliHz },
    };
    const RealKnob cREAL_KNOBS[] =
    {
@@ -231,9 +237,9 @@ bool ApplyOverride(const std::string& aOverride, DoeConfig& aConfig)
    }
    if (key == "channel")
    {
-      if (value == "ideal" || value == "wifi_ap")
+      if (value == "ideal" || value == "wifi_ap" || value == "manet")
       {
-         aConfig.mChannel = (value == "ideal") ? Channel::cIDEAL : Channel::cWIFI_AP;
+         aConfig.mChannel = (value == "ideal") ? Channel::cIDEAL : (value == "manet") ? Channel::cMANET : Channel::cWIFI_AP;
          return true;
       }
       return false;
@@ -291,7 +297,7 @@ std::string DescribeConfig(const DoeConfig& aConfig)
    text += (aConfig.mEndpoint == Endpoint::cMODELED_PHOTON) ? " endpoint=modeled_photon" : " endpoint=publication";
    const char* const wires[] = { "abstract", "xml_specified", "xml_lean", "tak_specified", "tak_lean" };
    text += std::string(" wire=") + wires[(aConfig.mWire >= 0 && aConfig.mWire < 5) ? aConfig.mWire : 0];
-   text += (aConfig.mChannel == Channel::cWIFI_AP) ? " channel=wifi_ap" : " channel=ideal";
+   text += (aConfig.mChannel == Channel::cWIFI_AP) ? " channel=wifi_ap" : (aConfig.mChannel == Channel::cMANET) ? " channel=manet" : " channel=ideal";
    text += (aConfig.mGroupMode == GroupMode::cTO_UNICAST) ? " group=unicast" : " group=basic";
    char buffer[96];
    for (const IntKnob& knob : cINT_KNOBS)

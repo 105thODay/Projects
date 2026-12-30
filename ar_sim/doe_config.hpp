@@ -18,6 +18,8 @@ struct Fanout
 struct Channel
 {
    static constexpr int cIDEAL   = 0;                // one collision domain, perfect scheduling, a fixed PHY rate (Rev 1 to 5)
+   static constexpr int cMANET   = 2;                // Rev 8: a MANET radio as a black box: one shared collision-free channel at phyBps,
+                                                     // plus the radio's own latency on every frame (data-sheet average); one hop
    static constexpr int cWIFI_AP = 1;                // 802.11 infrastructure: EDCA contention, ACKs and retries, the AP relays every frame
 };
 
@@ -87,6 +89,8 @@ struct DoeConfig
 
    // Topology
    int64_t mFanout                = Fanout::cUNICAST;
+   int64_t mCells                 = 0;               // > 1: equal cells, each its own multicast group on the one shared channel;
+                                                     // a frame occupies the channel for all but is delivered and owed only inside its cell
    int64_t mHops                  = 1;               // emissions per unicast copy; relays are other participants
    int64_t mFixturesPerRecipient  = 1;               // unicast: control and repair fixtures multiply per recipient
    int64_t mSharedEncode          = 0;               // 1: identical content for several recipients is encoded once
@@ -101,6 +105,7 @@ struct DoeConfig
    // Phases
    int64_t mSyncPhases            = 0;               // 1: every node shares one opportunity phase and one input instant;
                                                      // 2: one input instant, each node's own clock phases (Rev 6)
+                                                     // 3: one input instant per cell, own clock phases (Rev 8)
    double  mInputPhaseFrac        = -1.0;            // event-ready phase within the sender's opportunity period; -1 for seeded
    double  mRxPhaseFrac           = -1.0;            // recipient display-frame phase; -1 for seeded
    int64_t mPhaseOffsetUs         = 0;               // added to both phases: the 1 us boundary tests
@@ -161,6 +166,15 @@ struct DoeConfig
    int64_t mWifiDozing            = 0;               // stations in power save; any one makes the AP hold group frames for DTIM
    int64_t mWifiVoice             = 1;               // 1: urgent and control at AC_VO, the rest at AC_BE; 0: all at AC_BE
    int64_t mChargeMac             = 1;               // 1: MAC framing and every retry count against NET-002, as the profile says
+
+   // Two tiers and a cell change (Rev 8)
+   int64_t mSessionMilliHz        = 0;               // session tier: a coarse position to every participant, whatever the cell; 0: none
+   int64_t mMoveAtS               = 0;               // > 0 with cells: participant 0 moves from cell 0 to cell 1 at this time
+   int64_t mMoveOverlapMs         = 2000;            // it listens and sends state to both cells this long; inputs switch cell halfway
+
+   // MANET radio as a black box (Rev 8)
+   int64_t mManetLatencyUs        = 7000;            // mean radio latency per frame (SM5200 data sheet: 7 ms average at 20 MHz)
+   int64_t mManetTail             = 0;               // shape, which the data sheet does not give: 0 uniform on [0, 2 mean]; 1 exponential
 
    std::string mTracePrefix;                         // write the four trace ledgers as <prefix>_*.csv when set
    std::string mCorpusFile;                          // Rust port stage 0: append encoded messages to this JSONL file when set

@@ -1,0 +1,169 @@
+layout,workload,channel,case,passed,owed,late,late_pct,worst_ms,kbps,max_rolling,violations,busy,collided,state_age_p95
+"one cell of 8, own channel",normal,ideal 10 Mbit/s,no injected loss,True,3969,0,0.0,54.0,69.63333333333333,114872,0,5.62,0.0,70.2
+"8 cells of 8, one channel",normal,ideal 10 Mbit/s,no injected loss,True,32844,0,0.0,55.569,69.5,118976,0,44.65,0.0,69.8
+one group of 64,normal,ideal 10 Mbit/s,no injected loss,True,295596,0,0.0,55.817,69.8,123072,0,44.96,0.0,69.8
+"one cell of 8, own channel","together, aligned clocks",ideal 10 Mbit/s,no injected loss,True,4032,0,0.0,46.837,69.43333333333334,90992,0,5.58,0.0,62.6
+"8 cells of 8, one channel","together, aligned clocks",ideal 10 Mbit/s,no injected loss,False,32256,7,0.021701388888888888,100.11,69.13333333333333,90784,0,44.29,0.0,86.2
+one group of 64,"together, aligned clocks",ideal 10 Mbit/s,no injected loss,True,290304,0,0.0,99.592,69.39999999999999,92936,0,44.51,0.0,86.0
+"one cell of 8, own channel","strings, aligned clocks",ideal 10 Mbit/s,no injected loss,True,4704,0,0.0,56.169,71.0,157160,0,5.71,0.0,62.7
+"8 cells of 8, one channel","strings, aligned clocks",ideal 10 Mbit/s,no injected loss,True,37632,0,0.0,99.595,70.73333333333333,149664,0,45.34,0.0,87.8
+one group of 64,"strings, aligned clocks",ideal 10 Mbit/s,no injected loss,True,338688,0,0.0,98.522,71.06666666666666,155936,0,45.58,0.0,87.8
+"one cell of 8, own channel","together, own clocks",ideal 10 Mbit/s,no injected loss,True,4032,0,0.0,53.8,69.7,93240,0,5.61,0.0,70.2
+"8 cells of 8, one channel","together, own clocks",ideal 10 Mbit/s,no injected loss,True,32256,0,0.0,73.746,69.2,94688,0,44.36,0.0,71.8
+one group of 64,"together, own clocks",ideal 10 Mbit/s,no injected loss,True,290304,0,0.0,73.679,69.60000000000001,93816,0,44.67,0.0,71.6
+"one cell of 8, own channel","strings, own clocks",ideal 10 Mbit/s,no injected loss,True,4704,0,0.0,53.906,71.33333333333333,154712,0,5.74,0.0,70.2
+"8 cells of 8, one channel","strings, own clocks",ideal 10 Mbit/s,no injected loss,True,37632,0,0.0,74.289,70.83333333333333,155432,0,45.35,0.0,73.1
+one group of 64,"strings, own clocks",ideal 10 Mbit/s,no injected loss,True,338688,0,0.0,73.912,71.10000000000001,158488,0,45.6,0.0,73.2
+"one cell of 8, own channel","together by cell, own clocks",ideal 10 Mbit/s,no injected loss,True,4032,0,0.0,53.12,69.83333333333333,90024,0,5.64,0.0,69.0
+"8 cells of 8, one channel","together by cell, own clocks",ideal 10 Mbit/s,no injected loss,True,32256,0,0.0,55.557,69.3,91472,0,44.36,0.0,69.7
+one group of 64,"together by cell, own clocks",ideal 10 Mbit/s,no injected loss,True,290304,0,0.0,74.111,69.60000000000001,92368,0,44.6,0.0,71.6
+"one cell of 8, own channel","strings by cell, own clocks",ideal 10 Mbit/s,no injected loss,True,4704,0,0.0,54.471,71.43333333333334,159912,0,5.77,0.0,69.0
+"8 cells of 8, one channel","strings by cell, own clocks",ideal 10 Mbit/s,no injected loss,True,37632,0,0.0,66.192,70.86666666666667,163128,0,45.38,0.0,69.9
+one group of 64,"strings by cell, own clocks",ideal 10 Mbit/s,no injected loss,True,338688,0,0.0,75.439,71.26666666666667,159224,0,45.69,0.0,72.5
+"one cell of 8, own channel",normal,ideal 10 Mbit/s,two erasures,True,3969,0,0.0,76.306,69.63333333333333,114872,0,5.62,0.0,70.2
+"8 cells of 8, one channel",normal,ideal 10 Mbit/s,two erasures,True,32844,0,0.0,77.357,69.5,118976,0,44.65,0.0,69.8
+one group of 64,normal,ideal 10 Mbit/s,two erasures,True,295596,0,0.0,77.357,69.8,123072,0,44.96,0.0,69.8
+"one cell of 8, own channel","together, aligned clocks",ideal 10 Mbit/s,two erasures,True,4032,0,0.0,69.059,69.43333333333334,90992,0,5.58,0.0,62.6
+"8 cells of 8, one channel","together, aligned clocks",ideal 10 Mbit/s,two erasures,False,32256,32256,100.0,151.398,69.13333333333333,90784,0,44.29,0.0,86.2
+one group of 64,"together, aligned clocks",ideal 10 Mbit/s,two erasures,False,290304,290304,100.0,150.639,69.39999999999999,92936,0,44.51,0.0,86.0
+"one cell of 8, own channel","strings, aligned clocks",ideal 10 Mbit/s,two erasures,True,4704,0,0.0,78.392,71.0,157160,0,5.71,0.0,62.7
+"8 cells of 8, one channel","strings, aligned clocks",ideal 10 Mbit/s,two erasures,False,37632,36918,98.10267857142857,161.01,70.73333333333333,149664,0,45.34,0.0,87.8
+one group of 64,"strings, aligned clocks",ideal 10 Mbit/s,two erasures,False,338688,332262,98.10267857142857,161.891,71.06666666666666,155936,0,45.58,0.0,87.8
+"one cell of 8, own channel","together, own clocks",ideal 10 Mbit/s,two erasures,True,4032,0,0.0,76.022,69.7,93240,0,5.61,0.0,70.2
+"8 cells of 8, one channel","together, own clocks",ideal 10 Mbit/s,two erasures,False,32256,32256,100.0,136.253,69.2,94688,0,44.36,0.0,71.8
+one group of 64,"together, own clocks",ideal 10 Mbit/s,two erasures,False,290304,290304,100.0,135.638,69.53333333333335,93968,0,44.66,0.0,71.6
+"one cell of 8, own channel","strings, own clocks",ideal 10 Mbit/s,two erasures,True,4704,0,0.0,76.129,71.33333333333333,154712,0,5.74,0.0,70.2
+"8 cells of 8, one channel","strings, own clocks",ideal 10 Mbit/s,two erasures,False,37632,37632,100.0,136.253,70.83333333333333,155432,0,45.35,0.0,73.1
+one group of 64,"strings, own clocks",ideal 10 Mbit/s,two erasures,False,338688,338688,100.0,135.611,71.10000000000001,160824,0,45.64,0.0,73.2
+"one cell of 8, own channel","together by cell, own clocks",ideal 10 Mbit/s,two erasures,True,4032,0,0.0,75.342,69.83333333333333,90024,0,5.64,0.0,69.0
+"8 cells of 8, one channel","together by cell, own clocks",ideal 10 Mbit/s,two erasures,True,32256,0,0.0,78.392,69.3,91472,0,44.36,0.0,69.7
+one group of 64,"together by cell, own clocks",ideal 10 Mbit/s,two erasures,False,290304,290304,100.0,133.404,69.63333333333334,93224,0,44.62,0.0,71.6
+"one cell of 8, own channel","strings by cell, own clocks",ideal 10 Mbit/s,two erasures,True,4704,0,0.0,76.391,71.43333333333334,159912,0,5.77,0.0,69.0
+"8 cells of 8, one channel","strings by cell, own clocks",ideal 10 Mbit/s,two erasures,True,37632,0,0.0,91.794,70.86666666666667,163128,0,45.38,0.0,69.9
+one group of 64,"strings by cell, own clocks",ideal 10 Mbit/s,two erasures,False,338688,338310,99.88839285714286,136.088,71.23333333333333,159224,0,45.64,0.0,72.5
+"one cell of 8, own channel",normal,"AP, group at basic rate, all AC_BE",no injected loss,True,3969,0,0.0,63.247,77.7,128584,0,13.5,4.89,70.9
+"8 cells of 8, one channel",normal,"AP, group at basic rate, all AC_BE",no injected loss,False,32844,32711,99.59505541346974,12044.704,93.73333333333333,202816,1,82.25,40.4,4260.0
+one group of 64,normal,"AP, group at basic rate, all AC_BE",no injected loss,False,295596,294525,99.6376811594203,15173.817,95.96666666666665,218520,13,80.69,42.95,3688.5
+"one cell of 8, own channel","together, aligned clocks","AP, group at basic rate, all AC_BE",no injected loss,False,4032,21,0.5208333333333334,789.663,94.03333333333335,151272,0,12.75,31.23,116.6
+"8 cells of 8, one channel","together, aligned clocks","AP, group at basic rate, all AC_BE",no injected loss,False,32256,29099,90.21267361111111,3551.472,113.10000000000001,205904,3,72.6,64.05,453.1
+one group of 64,"together, aligned clocks","AP, group at basic rate, all AC_BE",no injected loss,False,290304,284949,98.15538194444444,20767.069,125.8,293536,1088,68.47,56.29,2444.4
+"one cell of 8, own channel","strings, aligned clocks","AP, group at basic rate, all AC_BE",no injected loss,False,4704,308,6.5476190476190474,1425.152,95.73333333333333,209536,115,12.93,31.52,120.8
+"8 cells of 8, one channel","strings, aligned clocks","AP, group at basic rate, all AC_BE",no injected loss,False,37632,37037,98.41889880952381,5858.845,110.43333333333334,268144,11496,70.1,63.86,1138.7
+one group of 64,"strings, aligned clocks","AP, group at basic rate, all AC_BE",no injected loss,False,338688,337113,99.53497023809524,22509.69,118.66666666666667,328016,14929,69.58,55.57,2363.0
+"one cell of 8, own channel","together, own clocks","AP, group at basic rate, all AC_BE",no injected loss,False,4032,7,0.1736111111111111,528.464,78.36666666666667,125352,0,13.56,4.45,70.9
+"8 cells of 8, one channel","together, own clocks","AP, group at basic rate, all AC_BE",no injected loss,False,32256,32228,99.91319444444444,12641.239,109.7,203008,2,81.68,47.51,4507.2
+one group of 64,"together, own clocks","AP, group at basic rate, all AC_BE",no injected loss,False,290304,289737,99.8046875,19501.41,113.36666666666667,235632,54,78.27,47.02,4590.8
+"one cell of 8, own channel","strings, own clocks","AP, group at basic rate, all AC_BE",no injected loss,False,4704,0,0.0,70.603,80.2,203680,1,13.77,4.48,70.9
+"8 cells of 8, one channel","strings, own clocks","AP, group at basic rate, all AC_BE",no injected loss,False,37632,37604,99.92559523809524,10567.22,102.26666666666667,264728,7824,81.89,45.97,3149.7
+one group of 64,"strings, own clocks","AP, group at basic rate, all AC_BE",no injected loss,False,338688,338121,99.83258928571429,20968.127,110.10000000000001,294784,9900,76.42,45.52,3179.7
+"one cell of 8, own channel","together by cell, own clocks","AP, group at basic rate, all AC_BE",no injected loss,True,4032,0,0.0,77.819,79.23333333333333,115544,0,13.51,5.84,70.9
+"8 cells of 8, one channel","together by cell, own clocks","AP, group at basic rate, all AC_BE",no injected loss,False,32256,32088,99.47916666666667,11444.104,96.73333333333333,180552,0,82.01,42.6,3994.5
+one group of 64,"together by cell, own clocks","AP, group at basic rate, all AC_BE",no injected loss,False,290304,289107,99.58767361111111,17379.518,112.10000000000001,243744,50,78.85,47.62,4556.6
+"one cell of 8, own channel","strings by cell, own clocks","AP, group at basic rate, all AC_BE",no injected loss,False,4704,0,0.0,78.138,80.93333333333334,200888,1,13.76,6.55,70.3
+"8 cells of 8, one channel","strings by cell, own clocks","AP, group at basic rate, all AC_BE",no injected loss,False,37632,37492,99.62797619047619,9620.631,98.7,238816,4256,81.98,43.26,4081.0
+one group of 64,"strings by cell, own clocks","AP, group at basic rate, all AC_BE",no injected loss,False,338688,337491,99.64657738095238,21773.601,112.43333333333334,303008,11038,74.99,45.4,3326.5
+"one cell of 8, own channel",normal,"AP, group at basic rate, all AC_BE",two erasures,False,3969,70,1.763668430335097,760.375,78.36666666666666,160496,0,13.52,5.2,70.9
+"8 cells of 8, one channel",normal,"AP, group at basic rate, all AC_BE",two erasures,False,32844,32837,99.97868712702473,15308.212,105.83333333333333,208232,19,78.46,39.35,5466.5
+one group of 64,normal,"AP, group at basic rate, all AC_BE",two erasures,False,295596,295092,99.82949701619778,23855.626,113.76666666666667,246888,193,70.92,39.55,5442.9
+"one cell of 8, own channel","together, aligned clocks","AP, group at basic rate, all AC_BE",two erasures,False,4032,357,8.854166666666666,1734.822,96.60000000000001,152616,0,12.96,30.16,121.1
+"8 cells of 8, one channel","together, aligned clocks","AP, group at basic rate, all AC_BE",two erasures,False,32256,32242,99.95659722222223,9916.088,128.20000000000002,212072,49,72.16,56.45,2919.7
+one group of 64,"together, aligned clocks","AP, group at basic rate, all AC_BE",two erasures,False,290304,289989,99.89149305555556,24736.772,140.86666666666667,294672,1946,65.65,52.85,4333.7
+"one cell of 8, own channel","strings, aligned clocks","AP, group at basic rate, all AC_BE",two erasures,False,4704,1330,28.273809523809526,2784.118,99.16666666666667,222944,172,12.95,30.71,130.4
+"8 cells of 8, one channel","strings, aligned clocks","AP, group at basic rate, all AC_BE",two erasures,False,37632,37625,99.98139880952381,7734.733,120.76666666666667,295392,11837,72.25,58.73,1332.8
+one group of 64,"strings, aligned clocks","AP, group at basic rate, all AC_BE",two erasures,False,338688,338562,99.96279761904762,25021.403,131.20000000000002,301312,18719,65.67,50.09,4075.6
+"one cell of 8, own channel","together, own clocks","AP, group at basic rate, all AC_BE",two erasures,False,4032,182,4.513888888888889,756.176,79.89999999999999,138384,0,13.58,4.25,70.9
+"8 cells of 8, one channel","together, own clocks","AP, group at basic rate, all AC_BE",two erasures,False,32256,32256,100.0,16718.8,124.2,247216,65,77.57,44.56,6070.4
+one group of 64,"together, own clocks","AP, group at basic rate, all AC_BE",two erasures,False,290304,290304,100.0,23504.604,129.63333333333333,261776,689,71.25,43.9,5422.0
+"one cell of 8, own channel","strings, own clocks","AP, group at basic rate, all AC_BE",two erasures,False,4704,343,7.291666666666667,1722.501,82.26666666666667,202344,2,13.83,5.08,71.0
+"8 cells of 8, one channel","strings, own clocks","AP, group at basic rate, all AC_BE",two erasures,False,37632,37632,100.0,13716.677,115.16666666666667,277160,10456,77.87,44.25,4195.6
+one group of 64,"strings, own clocks","AP, group at basic rate, all AC_BE",two erasures,False,338688,338688,100.0,25023.886,127.73333333333333,297272,13716,70.65,43.28,5205.9
+"one cell of 8, own channel","together by cell, own clocks","AP, group at basic rate, all AC_BE",two erasures,False,4032,217,5.381944444444445,1103.702,80.76666666666667,133928,0,13.6,6.28,70.4
+"8 cells of 8, one channel","together by cell, own clocks","AP, group at basic rate, all AC_BE",two erasures,False,32256,32242,99.95659722222223,14918.77,108.56666666666666,207832,2,78.2,40.52,5422.2
+one group of 64,"together by cell, own clocks","AP, group at basic rate, all AC_BE",two erasures,False,290304,290304,100.0,23963.84,130.66666666666666,265200,537,71.27,43.89,5816.5
+"one cell of 8, own channel","strings by cell, own clocks","AP, group at basic rate, all AC_BE",two erasures,False,4704,560,11.904761904761905,2389.207,84.53333333333333,206872,10,13.94,6.93,71.5
+"8 cells of 8, one channel","strings by cell, own clocks","AP, group at basic rate, all AC_BE",two erasures,False,37632,37618,99.96279761904762,16081.567,110.96666666666665,241280,4721,77.58,40.62,5491.4
+one group of 64,"strings by cell, own clocks","AP, group at basic rate, all AC_BE",two erasures,False,338688,338688,100.0,24917.715,127.89999999999999,292200,13540,70.5,44.03,4782.2
+"one cell of 8, own channel",normal,"AP, group at basic rate, AC_VO",no injected loss,True,3969,0,0.0,65.193,77.39999999999999,129688,0,13.5,4.04,70.9
+"8 cells of 8, one channel",normal,"AP, group at basic rate, AC_VO",no injected loss,False,32844,98,0.29838022165387895,3228.907,95.03333333333335,204040,12,84.1,49.38,1065.0
+one group of 64,normal,"AP, group at basic rate, AC_VO",no injected loss,False,295596,2772,0.9377664109121909,12036.96,98.60000000000001,255072,378,81.82,58.75,477.7
+"one cell of 8, own channel","together, aligned clocks","AP, group at basic rate, AC_VO",no injected loss,False,4032,70,1.7361111111111112,1850.288,116.39999999999999,190376,0,12.17,48.84,137.5
+"8 cells of 8, one channel","together, aligned clocks","AP, group at basic rate, AC_VO",no injected loss,False,32256,23331,72.33072916666667,19451.652,174.83333333333334,296672,60324,45.86,84.02,1033.0
+one group of 64,"together, aligned clocks","AP, group at basic rate, AC_VO",no injected loss,False,290304,214767,73.98003472222223,25028.357,199.66666666666666,451472,115834,47.66,91.2,1959.5
+"one cell of 8, own channel","strings, aligned clocks","AP, group at basic rate, AC_VO",no injected loss,False,4704,2149,45.68452380952381,2183.037,106.06666666666666,259976,1175,11.21,50.34,176.2
+"8 cells of 8, one channel","strings, aligned clocks","AP, group at basic rate, AC_VO",no injected loss,False,37632,33488,88.98809523809524,20427.849,152.5666666666667,468288,55412,39.43,84.96,1207.3
+one group of 64,"strings, aligned clocks","AP, group at basic rate, AC_VO",no injected loss,False,338688,310023,91.53645833333333,25030.851,170.23333333333335,569600,74935,41.06,88.87,2179.2
+"one cell of 8, own channel","together, own clocks","AP, group at basic rate, AC_VO",no injected loss,True,4032,0,0.0,74.91,79.36666666666666,121728,0,13.46,6.18,70.9
+"8 cells of 8, one channel","together, own clocks","AP, group at basic rate, AC_VO",no injected loss,False,32256,23086,71.57118055555556,12641.162,167.13333333333333,355280,48153,61.22,75.09,767.1
+one group of 64,"together, own clocks","AP, group at basic rate, AC_VO",no injected loss,False,290304,207963,71.63628472222223,24999.063,193.1,500520,105186,58.5,88.88,970.8
+"one cell of 8, own channel","strings, own clocks","AP, group at basic rate, AC_VO",no injected loss,False,4704,14,0.2976190476190476,146.732,80.5,210416,22,13.73,5.57,70.9
+"8 cells of 8, one channel","strings, own clocks","AP, group at basic rate, AC_VO",no injected loss,False,37632,32599,86.62574404761905,12776.79,138.70000000000002,484648,42865,57.41,74.47,827.6
+one group of 64,"strings, own clocks","AP, group at basic rate, AC_VO",no injected loss,False,338688,308007,90.94122023809524,25019.601,168.70000000000002,563680,73426,49.67,86.64,1097.0
+"one cell of 8, own channel","together by cell, own clocks","AP, group at basic rate, AC_VO",no injected loss,True,4032,0,0.0,77.055,82.83333333333333,137600,0,13.41,14.19,70.5
+"8 cells of 8, one channel","together by cell, own clocks","AP, group at basic rate, AC_VO",no injected loss,False,32256,1750,5.425347222222222,2973.465,113.73333333333333,232200,363,78.98,60.06,378.2
+one group of 64,"together by cell, own clocks","AP, group at basic rate, AC_VO",no injected loss,False,290304,208278,71.74479166666667,24704.91,192.33333333333334,456456,103394,55.56,87.35,957.3
+"one cell of 8, own channel","strings by cell, own clocks","AP, group at basic rate, AC_VO",no injected loss,False,4704,364,7.738095238095238,914.816,83.39999999999999,211136,56,13.74,12.68,70.5
+"8 cells of 8, one channel","strings by cell, own clocks","AP, group at basic rate, AC_VO",no injected loss,False,37632,22673,60.24925595238095,5277.424,114.89999999999999,399520,26532,76.75,59.93,356.6
+one group of 64,"strings by cell, own clocks","AP, group at basic rate, AC_VO",no injected loss,False,338688,307566,90.8110119047619,24824.966,167.86666666666667,581544,76192,52.2,86.71,1050.8
+"one cell of 8, own channel",normal,"AP, group at basic rate, AC_VO",two erasures,False,3969,42,1.0582010582010581,1010.491,77.66666666666667,146632,0,13.53,3.73,70.9
+"8 cells of 8, one channel",normal,"AP, group at basic rate, AC_VO",two erasures,False,32844,4711,14.343563512361467,3537.022,101.2,216656,122,83.1,50.6,710.9
+one group of 64,normal,"AP, group at basic rate, AC_VO",two erasures,False,295596,172998,58.525149190110824,24348.391,159.03333333333333,487104,51499,60.0,83.18,920.3
+"one cell of 8, own channel","together, aligned clocks","AP, group at basic rate, AC_VO",two erasures,False,4032,1029,25.520833333333332,2403.748,122.89999999999999,204632,4,12.18,50.66,183.1
+"8 cells of 8, one channel","together, aligned clocks","AP, group at basic rate, AC_VO",two erasures,False,32256,30394,94.22743055555556,23010.135,179.23333333333335,311960,67611,48.56,84.42,1145.4
+one group of 64,"together, aligned clocks","AP, group at basic rate, AC_VO",two erasures,False,290304,266301,91.73177083333333,25029.447,200.16666666666666,469432,112771,46.25,90.45,2484.8
+"one cell of 8, own channel","strings, aligned clocks","AP, group at basic rate, AC_VO",two erasures,False,4704,3248,69.04761904761905,4514.06,113.8,256224,1653,11.19,51.18,248.5
+"8 cells of 8, one channel","strings, aligned clocks","AP, group at basic rate, AC_VO",two erasures,False,37632,36750,97.65625,24580.324,159.0,453392,58722,42.43,83.68,1439.4
+one group of 64,"strings, aligned clocks","AP, group at basic rate, AC_VO",two erasures,False,338688,330939,97.71205357142857,25021.394,172.70000000000002,579744,79397,42.23,89.05,2239.8
+"one cell of 8, own channel","together, own clocks","AP, group at basic rate, AC_VO",two erasures,False,4032,350,8.680555555555555,893.372,83.0,153552,0,13.79,7.18,70.9
+"8 cells of 8, one channel","together, own clocks","AP, group at basic rate, AC_VO",two erasures,False,32256,30457,94.42274305555556,18454.991,173.4333333333333,310600,55768,60.99,75.36,915.0
+one group of 64,"together, own clocks","AP, group at basic rate, AC_VO",two erasures,False,290304,267435,92.12239583333333,25026.122,191.9333333333333,514832,99758,55.92,86.58,1005.1
+"one cell of 8, own channel","strings, own clocks","AP, group at basic rate, AC_VO",two erasures,False,4704,469,9.970238095238095,1916.987,82.93333333333334,207600,15,13.86,6.26,70.9
+"8 cells of 8, one channel","strings, own clocks","AP, group at basic rate, AC_VO",two erasures,False,37632,36603,97.265625,16875.563,149.46666666666667,463792,46949,55.43,74.21,1009.4
+one group of 64,"strings, own clocks","AP, group at basic rate, AC_VO",two erasures,False,338688,330561,97.60044642857143,24980.773,168.5666666666667,611768,73707,50.0,85.78,970.8
+"one cell of 8, own channel","together by cell, own clocks","AP, group at basic rate, AC_VO",two erasures,False,4032,504,12.5,947.464,87.60000000000001,175104,0,13.77,14.43,71.5
+"8 cells of 8, one channel","together by cell, own clocks","AP, group at basic rate, AC_VO",two erasures,False,32256,11851,36.740451388888886,9393.69,127.73333333333335,255112,3305,77.06,63.53,534.6
+one group of 64,"together by cell, own clocks","AP, group at basic rate, AC_VO",two erasures,False,290304,266742,91.88368055555556,24868.862,193.83333333333334,494632,108663,55.45,88.29,1020.4
+"one cell of 8, own channel","strings by cell, own clocks","AP, group at basic rate, AC_VO",two erasures,False,4704,1211,25.74404761904762,2264.061,87.63333333333333,232600,118,13.87,15.18,71.5
+"8 cells of 8, one channel","strings by cell, own clocks","AP, group at basic rate, AC_VO",two erasures,False,37632,29862,79.35267857142857,8333.189,128.03333333333333,444872,31971,71.66,63.04,645.7
+one group of 64,"strings by cell, own clocks","AP, group at basic rate, AC_VO",two erasures,False,338688,329616,97.32142857142857,24901.206,170.36666666666667,523480,77116,49.46,87.08,1053.7
+"one cell of 8, own channel",normal,"AP, converted to unicast, AC_VO",no injected loss,True,3969,0,0.0,57.219,80.06666666666666,135256,0,19.68,12.8,73.5
+"8 cells of 8, one channel",normal,"AP, converted to unicast, AC_VO",no injected loss,False,32844,905,2.7554500060893923,283.001,103.53333333333335,230304,405,72.36,87.53,22095.5
+one group of 64,normal,"AP, converted to unicast, AC_VO",no injected loss,False,295596,295596,100.0,22691.586,91.53333333333335,238080,513,76.61,117.23,-1.0
+"one cell of 8, own channel","together, aligned clocks","AP, converted to unicast, AC_VO",no injected loss,False,4032,0,0.0,94.621,126.46666666666665,208400,7,16.45,72.83,166.2
+"8 cells of 8, one channel","together, aligned clocks","AP, converted to unicast, AC_VO",no injected loss,False,32256,26409,81.87313988095238,12654.002,175.4333333333333,335504,61066,60.95,96.01,1273.5
+one group of 64,"together, aligned clocks","AP, converted to unicast, AC_VO",no injected loss,False,290304,290304,100.0,19809.716,175.4,441736,59087,76.05,106.77,12776.1
+"one cell of 8, own channel","strings, aligned clocks","AP, converted to unicast, AC_VO",no injected loss,False,4704,2625,55.80357142857143,646.51,110.96666666666665,285184,2175,15.03,73.1,207.5
+"8 cells of 8, one channel","strings, aligned clocks","AP, converted to unicast, AC_VO",no injected loss,False,37632,35715,94.90593112244898,19702.016,153.03333333333333,472232,56195,48.86,96.64,1334.9
+one group of 64,"strings, aligned clocks","AP, converted to unicast, AC_VO",no injected loss,False,338688,338688,100.0,16901.541,155.5,680048,76146,76.63,109.4,13709.9
+"one cell of 8, own channel","together, own clocks","AP, converted to unicast, AC_VO",no injected loss,True,4032,0,0.0,79.386,94.26666666666667,158088,0,19.7,33.42,74.8
+"8 cells of 8, one channel","together, own clocks","AP, converted to unicast, AC_VO",no injected loss,False,32256,26176,81.15079365079364,18551.147,171.9,314208,55155,69.34,91.82,6376.6
+one group of 64,"together, own clocks","AP, converted to unicast, AC_VO",no injected loss,False,290304,290304,100.0,21685.523,156.9333333333333,426848,32025,76.16,108.55,-1.0
+"one cell of 8, own channel","strings, own clocks","AP, converted to unicast, AC_VO",no injected loss,False,4704,1002,21.301020408163264,446.64,90.39999999999999,235408,369,19.62,30.83,74.4
+"8 cells of 8, one channel","strings, own clocks","AP, converted to unicast, AC_VO",no injected loss,False,37632,35511,94.36383928571429,15452.024,145.66666666666666,500584,47914,63.14,92.64,3583.7
+one group of 64,"strings, own clocks","AP, converted to unicast, AC_VO",no injected loss,False,338688,338688,100.0,21875.959,139.03333333333333,557528,62297,76.77,112.42,-1.0
+"one cell of 8, own channel","together by cell, own clocks","AP, converted to unicast, AC_VO",no injected loss,True,4032,0,0.0,76.368,95.56666666666666,167080,0,19.87,36.62,75.4
+"8 cells of 8, one channel","together by cell, own clocks","AP, converted to unicast, AC_VO",no injected loss,False,32256,7777,24.110243055555557,21513.52,120.39999999999999,256344,1304,72.06,90.98,20410.6
+one group of 64,"together by cell, own clocks","AP, converted to unicast, AC_VO",no injected loss,False,290304,290304,100.0,21721.301,155.4,417376,29732,76.16,108.85,-1.0
+"one cell of 8, own channel","strings by cell, own clocks","AP, converted to unicast, AC_VO",no injected loss,False,4704,1123,23.87329931972789,367.767,90.96666666666665,225912,403,19.35,35.44,74.7
+"8 cells of 8, one channel","strings by cell, own clocks","AP, converted to unicast, AC_VO",no injected loss,False,37632,34257,91.03156887755102,19574.576,120.83333333333333,498392,29546,71.07,89.98,14659.5
+one group of 64,"strings by cell, own clocks","AP, converted to unicast, AC_VO",no injected loss,False,338688,338688,100.0,21870.292,139.36666666666667,680560,63201,76.74,112.54,-1.0
+"one cell of 8, own channel",normal,"AP, converted to unicast, AC_VO",two erasures,True,3969,0,0.0,77.617,80.06666666666666,135256,0,19.68,12.8,73.5
+"8 cells of 8, one channel",normal,"AP, converted to unicast, AC_VO",two erasures,False,32844,7982,24.302764584094508,23559.876,113.16666666666667,273520,2337,72.92,88.3,23155.6
+one group of 64,normal,"AP, converted to unicast, AC_VO",two erasures,False,295596,295596,100.0,22795.639,92.10000000000001,246688,522,76.62,117.04,-1.0
+"one cell of 8, own channel","together, aligned clocks","AP, converted to unicast, AC_VO",two erasures,False,4032,357,8.854166666666666,1727.163,127.2,215016,43,16.46,70.96,184.1
+"8 cells of 8, one channel","together, aligned clocks","AP, converted to unicast, AC_VO",two erasures,False,32256,32044,99.34275793650794,20378.046,182.6,349704,78901,61.19,95.37,2670.6
+one group of 64,"together, aligned clocks","AP, converted to unicast, AC_VO",two erasures,False,290304,290304,100.0,20457.774,176.53333333333333,425880,61724,76.06,106.72,12709.1
+"one cell of 8, own channel","strings, aligned clocks","AP, converted to unicast, AC_VO",two erasures,False,4704,3409,72.4702380952381,3120.864,113.96666666666665,286016,2357,14.88,71.71,250.6
+"8 cells of 8, one channel","strings, aligned clocks","AP, converted to unicast, AC_VO",two erasures,False,37632,37503,99.65720663265306,24736.995,162.20000000000002,491912,64590,50.48,95.27,1605.2
+one group of 64,"strings, aligned clocks","AP, converted to unicast, AC_VO",two erasures,False,338688,338688,100.0,16973.96,157.13333333333335,672080,77569,76.63,109.32,13694.1
+"one cell of 8, own channel","together, own clocks","AP, converted to unicast, AC_VO",two erasures,False,4032,98,2.4305555555555554,1100.385,96.36666666666667,184336,0,19.85,32.77,76.0
+"8 cells of 8, one channel","together, own clocks","AP, converted to unicast, AC_VO",two erasures,False,32256,32174,99.74578373015873,22758.444,176.23333333333335,351224,60402,69.6,89.77,6691.4
+one group of 64,"together, own clocks","AP, converted to unicast, AC_VO",two erasures,False,290304,290304,100.0,22030.497,157.73333333333335,386800,33473,76.16,108.06,-1.0
+"one cell of 8, own channel","strings, own clocks","AP, converted to unicast, AC_VO",two erasures,False,4704,1617,34.375,757.493,90.3,235408,379,19.42,31.03,74.6
+"8 cells of 8, one channel","strings, own clocks","AP, converted to unicast, AC_VO",two erasures,False,37632,37581,99.86447704081633,23535.272,152.9,491152,53445,64.68,92.53,3758.4
+one group of 64,"strings, own clocks","AP, converted to unicast, AC_VO",two erasures,False,338688,338688,100.0,23629.449,140.4,673072,64562,76.77,112.47,-1.0
+"one cell of 8, own channel","together by cell, own clocks","AP, converted to unicast, AC_VO",two erasures,False,4032,56,1.3888888888888888,716.629,95.53333333333335,188552,0,19.87,36.08,75.8
+"8 cells of 8, one channel","together by cell, own clocks","AP, converted to unicast, AC_VO",two erasures,False,32256,22523,69.82576884920636,24942.732,141.1,328112,10707,72.85,90.48,22105.4
+one group of 64,"together by cell, own clocks","AP, converted to unicast, AC_VO",two erasures,False,290304,290304,100.0,21829.961,157.20000000000002,386600,31812,76.18,107.98,-1.0
+"one cell of 8, own channel","strings by cell, own clocks","AP, converted to unicast, AC_VO",two erasures,False,4704,1862,39.583333333333336,1930.462,92.13333333333333,233232,474,19.41,37.21,79.3
+"8 cells of 8, one channel","strings by cell, own clocks","AP, converted to unicast, AC_VO",two erasures,False,37632,36473,96.92017431972789,24154.468,141.83333333333334,443616,38122,71.06,91.62,10814.8
+one group of 64,"strings by cell, own clocks","AP, converted to unicast, AC_VO",two erasures,False,338688,338688,100.0,21978.877,140.76666666666668,616240,63934,76.75,112.36,-1.0

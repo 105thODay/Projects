@@ -10,6 +10,8 @@ namespace
    const int64_t cUID_STRIDE          = 1000000000;  // event uid = origin * stride + sequence
    const int     cGENERATE_STATE      = 0;
    const int     cGENERATE_CONTROL    = 1;
+   const int64_t cMOVE_GRACE_US       = 250000;     // Rev 8: a mover hears its old cell this long after its departure is announced
+   const int     cGENERATE_SESSION    = 3;          // Rev 8: the session-tier position is due
    const int     cGENERATE_REPAIR     = 2;
    const int     cBURST_BINS          = 6;           // loss-run histogram: lengths 1..4, then "5 or more"
    const int     cMAX_REQUESTED       = 8;           // sequences per repair request
@@ -149,12 +151,19 @@ Simulation::Simulation(const DoeConfig& aConfig)
       mTrace.Open(mConfig.mTracePrefix, mConfig.mCase + "_seed" + std::to_string(mConfig.mSeed));
    }
 
+   SimTime cellFirst = warmup;                       // syncPhases=3: the current cell's shared input instant
    mNodes.reserve(static_cast<size_t>(count));
    for (int id = 0; id < count; ++id)
    {
       mNodes.emplace_back(id, FromUs(mConfig.mWindowUs), mConfig.mLimitBits);
       Node& node = mNodes.back();
       node.mRemote.resize(static_cast<size_t>(count));
+      const int cellSize = (mConfig.mCells > 1) ? count / static_cast<int>(mConfig.mCells) : count;
+      node.mCell = id / cellSize;
+      for (int other = 0; other < count; ++other)
+      {
+         node.mRemote[static_cast<size_t>(other)].mJoined = (other / cellSize == node.mCell);
+      }
       node.mOpportunityPhase = (mConfig.mSyncPhases == 1) ? 0 : Below(mRngSetup, mPeriod);
       node.mDisplayPhase     = (mConfig.mRxPhaseFrac >= 0.0)
                              ? static_cast<SimTime>(mConfig.mRxPhaseFrac * static_cast<double>(mDisplayPeriod) + 0.5) + FromUs(mConfig.mPhaseOffsetUs)
@@ -188,8 +197,8 @@ Simulation::Simulation(const DoeConfig& aConfig)
 
       Schedule(node.mOpportunityPhase, EventKind::cOPPORTUNITY, id, 0);
 
-      const int64_t rates[] = { mConfig.mStateMilliHz, mConfig.mControlMilliHz, mConfig.mRepairMilliHz };
-      for (int what = 0; what < 3; ++what)
+      const int64_t rates[] = { mConfig.mStateMilliHz, mConfig.mControlMilliHz, mConfig.mRepairMilliHz, mConfig.mSessionMilliHz };
+      for (int what = 0; what < 4; ++what)
       {
          if (rates[what] > 0)
          {
@@ -218,8 +227,28 @@ Simulation::Simulation(const DoeConfig& aConfig)
          {
             first = warmup + Below(mRngSetup, inputPeriod);
          }
+         else if (mConfig.mSyncPhases == 3)
+         {
+            // Rev 8: one input instant per cell, drawn when the cell's first member is set up.
+            const int cellSize = (mConfig.mCells > 1) ? count / static_cast<int>(mConfig.mCells) : count;
+            if (id % cellSize == 0)
+            {
+               cellFirst = warmup + Below(mRngSetup, inputPeriod);
+            }
+            first = cellFirst;
+         }
          Schedule(first, EventKind::cINPUT, id, 0);
       }
+   }
+
+   if (mConfig.mMoveAtS > 0 && mConfig.mCells > 1)
+   {
+      const SimTime start   = mConfig.mMoveAtS * TimeUnit::cPER_S;
+      const SimTime overlap = FromUs(mConfig.mMoveOverlapMs * 1000);
+      Schedule(start, EventKind::cMOVE, 0, 0);
+      Schedule(start + overlap / 2, EventKind::cMOVE, 0, 1);
+      Schedule(start + overlap, EventKind::cMOVE, 0, 2);
+      Schedule(start + overlap + FromUs(cMOVE_GRACE_US), EventKind::cMOVE, 0, 3);
    }
 
    // Rev 6: encoded wire, motion and alignment. Each has its own random stream, so the
@@ -359,6 +388,38 @@ void Simulation::Run()
       case EventKind::cTX_END:
          OnTxEnd(event.mFrame);
          break;
+      case EventKind::cMOVE:
+      {
+         Node& mover = mNodes[0];
+         if (event.mIndex == 0)
+         {
+            mover.mSecondCell = 1;                   // hears cell 1 and sends it state
+            mover.mSecondOwed = true;
+         }
+         else if (event.mIndex == 1)
+         {
+            mover.mCell       = 1;                   // inputs and summaries now go to cell 1
+            mover.mSecondCell = 0;
+         }
+         else if (event.mIndex == 2)
+         {
+            mover.mSecondOwed = false;               // departure announced: cell 0 owes it nothing new
+         }
+         else
+         {
+            mover.mSecondCell = -1;                  // leaves cell 0's group, after inputs already under way have landed
+         }
+         break;
+      }
+      case EventKind::cMANET_READY:
+      {
+         Node& node = mNodes[static_cast<size_t>(event.mNode)];
+         event.mFrame.mMacEnqueue = mNow;
+         node.mMac.push_back(event.mFrame);
+         mResult.macHigh = std::max(mResult.macHigh, static_cast<long>(node.mMac.size()));
+         TryGrant();
+         break;
+      }
       case EventKind::cOPPORTUNITY:
          OnOpportunity(mNodes[static_cast<size_t>(event.mNode)]);
          break;
@@ -401,7 +462,7 @@ void Simulation::OnInput(Node& aNode)
       const int64_t inputId = mNextInputId++;
       for (const Node& other : mNodes)
       {
-         if (other.mId == aNode.mId)
+         if (other.mId == aNode.mId || (other.mCell != aNode.mCell && !(other.mSecondCell == aNode.mCell && other.mSecondOwed)))
          {
             continue;
          }
@@ -409,6 +470,7 @@ void Simulation::OnInput(Node& aNode)
          obligation.mInputId   = inputId;
          obligation.mOrigin    = aNode.mId;
          obligation.mRecipient = other.mId;
+         obligation.mCell      = aNode.mCell;
          obligation.mInputTime = mNow;
          obligation.mReadyTime = mNow + FromUs(mConfig.mInputReadyUs);
          obligation.mDeadline  = mNow + FromUs(mConfig.mDeadlineUs);
@@ -456,7 +518,7 @@ SimTime Simulation::NextInputTime(Node& aNode)
 
 void Simulation::OnReady(Node& aNode, int aFirstObligation)
 {
-   const int     recipients = static_cast<int>(mNodes.size()) - 1;
+   const int     recipients = ObligationCount(aFirstObligation);
    const int64_t bytes      = (static_cast<int64_t>(aNode.mOutstandingEvents) + 1) * UrgentBits(aNode) / 8;
    if (aNode.mOutstandingEvents >= mConfig.mUrgentEventCap || bytes > mConfig.mUrgentByteCap)
    {
@@ -502,6 +564,9 @@ int Simulation::AddEvent(Node& aNode, int aEntityOp, int64_t aEntityUid, SimTime
    record.mInputTime       = aInputTime;
    record.mReadyTime       = mNow;
    record.mFirstObligation = aFirstObligation;
+   // The cell is the owner's at onset, when the obligations were frozen, not at readiness.
+   record.mCell            = (aFirstObligation >= 0 && static_cast<size_t>(aFirstObligation) < mObligations.size())
+                           ? mObligations[static_cast<size_t>(aFirstObligation)].mCell : aNode.mCell;
    record.mJobsOutstanding = 0;
    record.mBlockArmed      = false;
    const int index = static_cast<int>(aNode.mEvents.size());
@@ -559,6 +624,12 @@ void Simulation::FinishJob(Node& aNode, int aEvent)
 
 void Simulation::OnGenerate(Node& aNode, int aWhat)
 {
+   if (aWhat == cGENERATE_SESSION)
+   {
+      aNode.mSessionPending = true;                  // the newest state goes out to everyone at the next opportunity with room
+      Schedule(mNow + PeriodFromMilliHz(mConfig.mSessionMilliHz), EventKind::cGENERATE, aNode.mId, aWhat);
+      return;
+   }
    if (aWhat == cGENERATE_STATE)
    {
       if (!mAlign.empty())
@@ -579,6 +650,7 @@ void Simulation::OnGenerate(Node& aNode, int aWhat)
          aNode.mStateEpoch   = mAlign.empty() ? 0 : mAlign[static_cast<size_t>(aNode.mId)].mEpoch;
       }
       aNode.mStateRevision += 1;
+      aNode.mLastStateSample = mNow;
       for (PendingState& pending : aNode.mPendingState)
       {
          if (pending.mPending)
@@ -615,9 +687,60 @@ Frame Simulation::NewFrame(const Node& aNode, int aClass, int aOp, int aRecipien
    frame.mOrigin         = aNode.mId;
    frame.mSender         = aNode.mId;
    frame.mFinalRecipient = aRecipient;
+   frame.mCell           = aNode.mCell;
    frame.mBits           = static_cast<int>(aBits);
    frame.mNextHop        = (aRecipient < 0) ? -1 : NextHop(frame);
    return frame;
+}
+
+// Cells (Rev 8): the participants split into equal groups of consecutive ids. Every
+// cell shares the one channel; a cell is a multicast group, so a frame is delivered
+// to, and owed to, the sender's cell only.
+int Simulation::CellSize() const
+{
+   const int count = static_cast<int>(mNodes.size());
+   return (mConfig.mCells > 1) ? count / static_cast<int>(mConfig.mCells) : count;
+}
+
+int Simulation::CellOf(const Frame& aFrame) const
+{
+   if (aFrame.mEventIndex >= 0 && aFrame.mOp != FrameOp::cTAKEOVER)
+   {
+      return mNodes[static_cast<size_t>(aFrame.mOrigin)].mEvents[static_cast<size_t>(aFrame.mEventIndex)].mCell;
+   }
+   return aFrame.mCell;
+}
+
+bool Simulation::Hears(const Frame& aFrame, int aRecipient) const
+{
+   const Node& node = mNodes[static_cast<size_t>(aRecipient)];
+   const int   cell = CellOf(aFrame);
+   return aFrame.mSession || node.mCell == cell || node.mSecondCell == cell;
+}
+
+// An input's obligations sit together, one per recipient that heard its owner's cell at onset.
+int Simulation::ObligationCount(int aFirst) const
+{
+   int count = 0;
+   while (static_cast<size_t>(aFirst + count) < mObligations.size() &&
+          mObligations[static_cast<size_t>(aFirst + count)].mInputId == mObligations[static_cast<size_t>(aFirst)].mInputId)
+   {
+      ++count;
+   }
+   return count;
+}
+
+int Simulation::ObligationFor(int aFirst, int aRecipient) const
+{
+   const int count = ObligationCount(aFirst);
+   for (int offset = 0; offset < count; ++offset)
+   {
+      if (mObligations[static_cast<size_t>(aFirst + offset)].mRecipient == aRecipient)
+      {
+         return aFirst + offset;
+      }
+   }
+   return -1;                                        // not owed: the recipient joined the cell after onset
 }
 
 // The receiver of the emission about to be made. Relays are the other
@@ -931,6 +1054,34 @@ void Simulation::OnOpportunity(Node& aNode)
          Encode(aNode, frame);
          pending.mPending  = false;
          pending.mLastSent = mNow;
+         if (aNode.mSecondCell >= 0)
+         {
+            // Rev 8: during a move the same state goes to the second cell as its own emission.
+            Frame copy = frame;
+            copy.mCell = aNode.mSecondCell;
+            if (Admit(aNode, FrameClass::cSTATE, copy.mBits))
+            {
+               Encode(aNode, copy);
+               mResult.moveStateCopies += 1;
+            }
+         }
+      }
+   }
+   if (aNode.mSessionPending)
+   {
+      // Rev 8: the session tier. The newest state, addressed to every participant.
+      Frame frame = NewFrame(aNode, FrameClass::cSTATE, FrameOp::cSTATE, -1, mConfig.mStateBits);
+      frame.mSampleTime = aNode.mLastStateSample;
+      frame.mRevision   = aNode.mStateRevision;
+      frame.mCalEpoch   = aNode.mStateEpoch;
+      frame.mSession    = true;
+      std::copy(aNode.mStatePose, aNode.mStatePose + 4, frame.mPose);
+      std::copy(aNode.mStateVel, aNode.mStateVel + 3, frame.mVel);
+      if (Admit(aNode, FrameClass::cSTATE, Prepare(aNode, frame)))
+      {
+         Encode(aNode, frame);
+         aNode.mSessionPending = false;
+         mResult.sessionFrames += 1;
       }
    }
 
@@ -981,6 +1132,18 @@ void Simulation::OnEncodeDone(Node& aNode, Frame aFrame)
       job.mTo      = static_cast<int>(mNodes.size());   // the AP
       job.mEnqueue = mNow;
       WifiEnqueue(aNode.mId, WifiAc(aFrame), job);
+      return;
+   }
+   if (mConfig.mChannel == Channel::cMANET)
+   {
+      // The radio is a black box: each frame waits out the radio's latency, in order, then
+      // takes its turn on the one channel. The data sheet gives the mean only; the shape is a knob.
+      const double  mean  = static_cast<double>(FromUs(mConfig.mManetLatencyUs));
+      const double  draw  = Unit(mRngWifi);
+      const SimTime delay = (mConfig.mManetTail == 0) ? static_cast<SimTime>(2.0 * mean * draw)
+                                                      : static_cast<SimTime>(-mean * std::log(1.0 - draw));
+      aNode.mManetReady = std::max(aNode.mManetReady, mNow + delay);
+      ScheduleFrame(aNode.mManetReady, EventKind::cMANET_READY, aNode.mId, aFrame);
       return;
    }
    aNode.mMac.push_back(aFrame);
@@ -1146,7 +1309,7 @@ void Simulation::OnTxEnd(Frame aFrame)
    for (const Node& node : mNodes)
    {
       const int id = node.mId;
-      if (id == aFrame.mSender || (aFrame.mNextHop >= 0 && id != aFrame.mNextHop))
+      if (id == aFrame.mSender || (aFrame.mNextHop >= 0 && id != aFrame.mNextHop) || !Hears(aFrame, id))
       {
          continue;
       }
@@ -1387,8 +1550,12 @@ void Simulation::ApplyEvent(Node& aNode, const Frame& aFrame)
    {
       return;
    }
-   const int offset = (aNode.mId < aFrame.mOrigin) ? aNode.mId : aNode.mId - 1;
-   Obligation& obligation = mObligations[static_cast<size_t>(record.mFirstObligation + offset)];
+   const int owed = ObligationFor(record.mFirstObligation, aNode.mId);
+   if (owed < 0)
+   {
+      return;
+   }
+   Obligation& obligation = mObligations[static_cast<size_t>(owed)];
    obligation.mApplyCount += 1;
    if (obligation.mApplyCount > 1)
    {
@@ -1456,12 +1623,13 @@ void Simulation::ApplyState(Node& aNode, const Frame& aFrame)
       for (int sample = 0; sample < cSTATE_AGE_SAMPLES; ++sample)
       {
          const SimTime instant = remote.mStateArrival + ((2 * sample + 1) * (mNow - remote.mStateArrival)) / (2 * cSTATE_AGE_SAMPLES);
-         mResult.stateAge.push_back(instant - remote.mStateSample);
+         (remote.mStateSession ? mResult.sessionAge : mResult.stateAge).push_back(instant - remote.mStateSample);
       }
    }
    remote.mStateRevision = aFrame.mRevision;
    remote.mStateSample   = aFrame.mSampleTime;
    remote.mStateArrival  = mNow;
+   remote.mStateSession  = aFrame.mSession;
    std::copy(aFrame.mPose, aFrame.mPose + 4, remote.mPubPose);
    std::copy(aFrame.mVel, aFrame.mVel + 3, remote.mPubVel);
    if (mAlign.empty() || mNow < mConfig.mWarmupS * TimeUnit::cPER_S)
@@ -1862,6 +2030,13 @@ void Simulation::OnControl(Node& aNode, const Frame& aFrame)
       return;
    }
    RemoteOwner& remote = aNode.mRemote[static_cast<size_t>(aFrame.mOrigin)];
+   if (!remote.mJoined)
+   {
+      // Rev 8: the first summary from an owner met mid-session sets the floor; its earlier inputs are not repaired.
+      remote.mJoined = true;
+      remote.mContig = std::max(remote.mContig, aFrame.mSummaryComplete);
+      return;
+   }
    if (aFrame.mSummaryComplete <= remote.mContig)
    {
       remote.mGapSince = -1;
@@ -2016,6 +2191,7 @@ void Simulation::Finish()
    {
       const size_t id = static_cast<size_t>(node.mId);
       mResult.maxRollingBits[id] = node.mLedger.MaxObserved();
+      mResult.moverMaxRolling    = (node.mId == 0) ? node.mLedger.MaxObserved() : mResult.moverMaxRolling;
       mResult.chargedBits[id]    = node.mLedger.TotalCharged();
       mResult.ledgerViolations  += static_cast<long>(node.mLedger.Violations());
       if (mScriptEntityEvent >= 0 && node.mId != 0)
@@ -2094,6 +2270,17 @@ void Simulation::Finish()
                mResult.late += 1;                    // applied for convergence; the deadline failure stands
                outcome = "late_correct";
             }
+         }
+      }
+      if (mConfig.mMoveAtS > 0 && (obligation.mOrigin == 0 || obligation.mRecipient == 0))
+      {
+         // Rev 8: the mover's inputs and the inputs owed to it, from 1 s before the move to 1 s after it.
+         const SimTime start = mConfig.mMoveAtS * TimeUnit::cPER_S;
+         if (obligation.mInputTime >= start - TimeUnit::cPER_S &&
+             obligation.mInputTime < start + FromUs(mConfig.mMoveOverlapMs * 1000) + TimeUnit::cPER_S)
+         {
+            mResult.moveOwed += 1;
+            mResult.moveLate += (std::string(outcome) != "on_time_correct") ? 1 : 0;
          }
       }
       for (const std::pair<SimTime, SimTime>& outage : outages)

@@ -80,6 +80,7 @@ struct CotMessage
    // control and repair
    int                  mMembershipEpoch = 0;
    int64_t              mHighestSequence = 0;
+   int64_t              mWideSequence = -1;          // Rev 9: owner's highest complete session-wide sequence; -1 absent
    int                  mRequestOwner = -1;          // REPAIR_REQUEST: whose events are missing
    std::vector<int64_t> mMissing;
    // calibration (mission-frame change since the previous epoch)

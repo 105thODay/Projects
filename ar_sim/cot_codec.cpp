@@ -895,7 +895,13 @@ std::string CotCodec::Detail(const CotMessage& aMessage) const
       case Field::cVALUE:             value = Hex(aMessage.mValue, 16); break;
       case Field::cCLOCK_OFFSET:      value = std::to_string(aMessage.mClockOffsetUs); break;
       case Field::cMEMBERSHIP:        value = std::to_string(aMessage.mMembershipEpoch); break;
-      case Field::cHIGHEST:           value = std::to_string(aMessage.mHighestSequence); break;
+      case Field::cHIGHEST:
+         value = std::to_string(aMessage.mHighestSequence);
+         if (aMessage.mWideSequence >= 0)
+         {
+            value += "," + std::to_string(aMessage.mWideSequence);   // Rev 9: "cell,session-wide"
+         }
+         break;
       case Field::cREQUEST_OWNER:     value = Participant(aMessage.mRequestOwner); break;
       case Field::cMISSING:
          for (size_t index = 0; index < aMessage.mMissing.size(); ++index)
@@ -1080,7 +1086,17 @@ bool CotCodec::DecodeDetail(const XmlElement& aDetail, CotMessage& aMessage, std
       case Field::cVALUE:             ok = ParseUnsigned(text, aMessage.mValue, 16) && text.size() == 16; break;
       case Field::cCLOCK_OFFSET:      ok = ParseInteger(text, aMessage.mClockOffsetUs); break;
       case Field::cMEMBERSHIP:        ok = ParseInteger(text, number); aMessage.mMembershipEpoch = static_cast<int>(number); break;
-      case Field::cHIGHEST:           ok = ParseInteger(text, aMessage.mHighestSequence); break;
+      case Field::cHIGHEST:
+      {
+         const size_t comma = text.find(',');
+         aMessage.mWideSequence = -1;
+         ok = ParseInteger(text.substr(0, comma), aMessage.mHighestSequence);
+         if (ok && comma != std::string::npos)
+         {
+            ok = ParseInteger(text.substr(comma + 1), aMessage.mWideSequence) && aMessage.mWideSequence >= 0;
+         }
+         break;
+      }
       case Field::cREQUEST_OWNER:     ok = ParticipantIndex(text, aMessage.mRequestOwner); break;
       case Field::cMISSING:
       {

@@ -176,6 +176,10 @@ struct RemoteOwner
    SimTime           mLastRequest = -1;              // last repair request
    SimTime           mGapSince = -1;                 // when a summary first showed a missing event
    bool              mStateSession = false;          // Rev 8: the state on show came by the session tier
+   int64_t           mWideContig = 0;                // Rev 9: the same three for the owner's session-wide numbering
+   std::set<int64_t> mWideBeyond;
+   SimTime           mWideLastRequest = -1;
+   SimTime           mWideGapSince = -1;
    bool              mJoined = true;                 // Rev 8: false until this owner's first summary is heard; history before it is not repaired
    int               mStateRevision = 0;             // newest state revision published
    SimTime           mStateSample = -1;
@@ -462,7 +466,7 @@ private:
    void ApplyState(Node& aNode, const Frame& aFrame);
    void OnControl(Node& aNode, const Frame& aFrame);
    void OnRepairRequest(Node& aNode, const Frame& aFrame);
-   void MarkReceived(Node& aNode, int aOwner, int64_t aSeq);
+   void MarkReceived(Node& aNode, int aOwner, int64_t aSeq, bool aWide = false);
    SimTime PhotonTime(const Node& aNode, SimTime aPublish) const;
 
    void OnScript(int aStep);

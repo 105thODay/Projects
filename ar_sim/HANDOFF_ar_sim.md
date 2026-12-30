@@ -1,6 +1,6 @@
 # HANDOFF — Networked AR Renderer Networking Simulator (`ar_sim`)
 
-_Rev 9, 2026-12-30: eight follow-on studies on the MANET channel (player limits, a relay hop, copy spacing, retained-state sizing, session-wide inputs, cell size, channel reuse, a hearing-driven change of cell) and a proposed 64-participant configuration: one group of 64 with repair once to all, cells kept as the fallback (section 3g)._
+_Rev 9, 2026-12-30: eight follow-on studies on the MANET channel (player limits, a relay hop, copy spacing, retained-state sizing, session-wide inputs, cell size, channel reuse, a hearing-driven change of cell) and a proposed 64-participant configuration: eight multicast groups of 8 with every input session-wide, repair once to the session group, summaries at 5 Hz, the session tier at 3 Hz and a change of cell on hearing; one group of 64 is the alternative (section 3g)._
 _Rev 8, 2026-12-30: 64 participants as eight multicast cells of 8; a MANET radio as a black-box channel built from the StreamCaster MINI 5200 data sheet, now the operating channel; a session tier that reaches every participant; a mid-match change of cell; the ICD's section 10 and the margin tests rerun on the MANET channel (section 3f). The access-point concept was retired on 30 December 2026._
 _Rev 7, 2026-11-13: the ideal medium again, with TAK Protocol v1 (lean) as the wire format for every run; the matrix, the human-input search, the 16-participant battery and the player-count limits rerun that way (section 3e)._
 _Rev 6: encoded-wire CoT in the simulator, serverless anchor sharing over the peer positioning function, an 802.11 access-point channel with contention and DTIM buffering, and the player-count limits rerun on it (section 3d)._
@@ -128,6 +128,8 @@ should match across compilers. That has not been confirmed on MSVC.
    change; they were rechecked after every Rev 8 edit.
 7. (Rev 9) With the Rev 9 knobs off, six runs (ideal and MANET; two erasures, loss, blockage,
    blackouts, a timed change of cell, and R1) print the same result lines as the Rev 8 build.
+   After the two-count receiver and the wire change, eight runs (those, a hearing-driven
+   move and a relay) print the same lines as commit 170decb.
 
 ## 3. Results (97 run groups, 405 runs, about 25 s; full tables in `ar_summary.md`)
 
@@ -827,7 +829,8 @@ Eight follow-on studies on the MANET channel model (A35, A38), then the changes 
 ledger put together. All runs use the November operating point with `channel=manet`,
 radio latency 0 to 14 ms unless a row says otherwise. Result tables: `limits_manet.md`,
 `multihop_manet.md`, `spacing_manet.md`, `wide_manet.md`, `cellsize_manet.md`,
-`reuse_manet.md`, `movehear_manet.md`, `free_items_manet.md`; each has its script in `tools/`.
+`reuse_manet.md`, `movehear_manet.md`, `free_items_manet.md`, `proposed64_manet.md`; each has
+its script in `tools/`.
 
 ### Player-count limits (`limits_manet.md`; ladder 8 to 192, two 30 s seeds)
 
@@ -923,21 +926,62 @@ radio latency 0 to 14 ms unless a row says otherwise. Result tables: `limits_man
 | B2: as B, summaries 3 Hz | 90 / 90 / 101 ms (63 of 181,440 late) | 84 / 242 ms | 0.81 s | 26 % |
 | B3: as B, session 3 Hz | 89 / 90 / 99 ms | 81 / 358 ms | 0.58 s | 26 % |
 
-81. **One group of 64 with repair once to all (A2) is the proposed 64-participant
-    configuration** where every participant is in range and the channel gives 20 Mbit/s or
-    more. Every participant gets every other's position at 78 ms and every input; recovery
-    after a shared outage is 0.54 s; airtime is the lowest of the six. It needs no cells, no
-    session tier, no second sequence number and no change-of-cell procedure. It needs the
-    once-to-all repair: with repair to each asker the same configuration takes 5.6 s (A).
-82. **A2 leaves 2 ms of volley margin** (96 to 98 ms where a per-cell volley is 90), and it
-    raises receive load to about 945 position frames a second a device, against about 105 in
-    a cell of 8 with the session tier. That receive load has not been run on the phones.
+81. **Eight groups of 8 with the four no-cost changes (B3) is the proposed 64-participant
+    configuration.** Every input is session-wide; a session-wide input is repaired once to
+    the session group; summaries run at 5 Hz and the session tier at 3 Hz; a change of cell
+    switches on hearing (finding 79). Worst input to effect is 89 ms in normal play, 90 ms
+    for per-cell strings and 99 ms with all 64 firing at once; position age is 81 ms in the
+    cell and 358 ms across cells; recovery after a shared outage is 0.58 s; the channel is
+    26 % busy. The second sequence number in the summary (finding 75) is optional here
+    (finding 88).
+82. **What the groups buy over one group of 64.** A volley inside a group lands at 90 ms
+    against 96 to 98; a device decodes about 105 to 115 position frames a second against
+    about 945; four cells in mutual range pass at 10 Mbit/s and two at 5 (finding 78), where
+    one group needs 20; per-cell volleys hold to 192 participants where a single volley
+    holds to 64 (finding 66); and groups may be out of range of each other.
 83. **In cells, the faster session tier and the faster summaries compete for the same
-    82 kbit.** Both at 5 Hz raise in-cell position age from 78 to 106 ms (B). Take one: B3
-    keeps the cell at 81 ms with 0.58 s recovery; B2 brings position across cells to 242 ms
-    but put one all-64 volley input 1 ms over.
-84. **Cells remain the fallback** below 20 Mbit/s, where they contain volleys (findings 66,
-    78), and for groups out of range of each other.
+    82 kbit.** Both at 5 Hz raise in-cell position age from 78 to 106 ms (B). B3 takes the
+    summaries; B2 takes the session tier, brings position across cells to 242 ms, and put
+    one all-64 volley input 1 ms over.
+84. **One group of 64 with repair once to all (A2) is the alternative**, where every
+    participant must see every other's position at 78 ms, all are in range, and the channel
+    gives 20 Mbit/s or more. It needs no cells, session tier, second sequence number or
+    change of cell. It needs the once-to-all repair (5.6 s without it, row A), leaves 2 ms
+    of volley margin, and its receive load of about 945 frames a second has not been run on
+    the phones.
+
+### The proposed configuration run as one (`proposed64_manet.md`; six 30 s seeds)
+
+Eight cells of 8, session tier 3 Hz, summaries 5 Hz to the session group with both sequence
+numbers on the wire, repair once to the session group, participant 0 changing cell on
+hearing at 15 s; every input session-wide, then half of them.
+
+| test | late | worst input to effect | inputs switch after (min / median / max) |
+|---|---|---|---|
+| normal, two erasures | none | 90 ms | 0.25 / 0.38 / 0.80 s |
+| each cell fires strings, two erasures | none | 90 ms | 0.25 / 0.38 / 2.11 s |
+| all 64 fire at one instant, two erasures | none | 99 ms | 0.28 / 0.39 / 1.17 s |
+| 3 % loss | 12 of 376,551 | 1.08 s | 0.32 / 0.38 / 1.13 s |
+| 10 % loss | 0.11 % | 2.06 s | 0.26 / 0.43 / 0.58 s |
+| 100 ms blackouts | 1.02 % | 0.62 s | 0.25 / 0.34 / 0.60 s |
+
+85. **The proposed configuration holds as one.** No input misses the bound in the three
+    bounded tests, nothing is left unshown, position age is 82 ms in the cell and 358 ms
+    across cells, the channel is 26 % busy and the worst rolling second is 166 kbit. Under
+    loss and blackouts the mover's inputs are late at the same rate as everyone's (5 of
+    3,196 at 10 % loss; 29 of 3,196 after blackouts).
+86. **The move is faster at 5 Hz summaries**: median 0.38 s to switch against 0.55 s at 3 Hz.
+    It stretches when the mover's own ledger is busy: 2.11 s at worst during lockstep
+    strings (3.37 s with half the inputs cell-only). Those rows put no mover input inside
+    the move window, so a move during a string is not yet exercised.
+87. **The second sequence number costs 3 to 4 B.** The summary grows from 243 to 247 B to
+    246 to 251 B. It rides the existing highest-sequence field as "cell,session-wide", so
+    every message without it is byte-identical and the anchors and the golden corpus hold.
+    The Rust port's codec does not parse the two-number form yet.
+88. **With every input session-wide the second number is redundant**: the two counts are
+    always equal. It is needed only when some inputs stay inside the cell. With half the
+    inputs cell-only the same six tests pass (none late in the bounded tests; 0.10 % at 10 %
+    loss), each receiver keeping both counts for each owner.
 
 Not modeled in Rev 9: the session layer of `ar_device` (leader, admission, catch-up) at 64;
 receive load on the phones at 945 frames a second; a relay of the session group between
@@ -1098,7 +1142,9 @@ out-of-range cells; the radio's own loss; narrower channel bandwidths' latency.
   number so no random stream moves, is owed to every participant. Its copies and repairs are
   heard by all. The owner numbers these inputs apart; with the knob on, summaries go to the
   session group and carry that second number, and a participant of another cell tracks and
-  requests by it. The wire codec does not yet carry the second number (about 8 B).
+  requests by it. A receiver keeps both counts for each owner: the cell count while it hears
+  the owner's cell, the session-wide count always. The wire carries the second number after a
+  comma in the highest-sequence field (`hs`), only when the knob is on (3 to 4 B).
 - A42. **Repair once to all** (`repairCommon`, Rev 9). The owner answers a request with one
   frame to the group, and ignores further requests for that input for one re-request
   interval. 1 applies it to session-wide inputs, 2 to every input.
@@ -1106,9 +1152,11 @@ out-of-range cells; the radio's own loss; narrower channel bandwidths' latency.
   listens, the mover's summary also goes to the new cell, ahead of any second-cell state
   copy; it switches when it has heard a summary from every member of the new cell and sent
   two of its own; departure is announced at the switch; it leaves the old group 250 ms later.
-- A44. **Proposed 64-participant configuration** (Rev 9; Proposed, not ruled). One group of
-  64, `controlHz=5 repairCommon=2`, on `channel=manet phyBps=20000000`. Cells with the
-  session tier (A34, A36) remain for lower rates and out-of-range groups.
+- A44. **Proposed 64-participant configuration** (Rev 9; Proposed, not ruled). Eight cells
+  of 8 on `channel=manet phyBps=20000000` with `cells=8 sessionHz=3 controlHz=5 widePct=100
+  repairCommon=1`, and `moveHear=1` for a change of cell. The alternative is one group of
+  64 with `controlHz=5 repairCommon=2`. The second sequence number is optional while every
+  input is session-wide (finding 88).
 
 ## 6. Open items, priority order
 
@@ -1163,16 +1211,20 @@ concern the access point, retired on 30 December 2026; they stay for the record.
 16. **Burst loss at a matched mean**, and blockage sweeps between two and three copy
     periods, where the bounded claim ends.
 17. **Durable transactions and receipts** (section 04) are not modeled.
-18. **(Rev 9) Rule on the 64-participant configuration** (findings 81 to 84, A44): one group
-    of 64 with repair once to all, or cells with one of the two rate increases. If one
-    group, adopt repair once to all in the ICD and the session layer.
-19. **(Rev 9) Measure receive load on the phones at 64** (finding 82): about 945 position
-    frames a second a device in one group. The harness has run one cell of 8.
+18. **(Rev 9) Rule on the 64-participant configuration** (findings 81 to 84, A44): eight
+    groups of 8 with the four no-cost changes, as proposed, or one group of 64 with repair
+    once to all. Either way, adopt repair once to the group in the ICD and the session layer.
+19. **(Rev 9) Measure receive load on the phones at 64** (findings 82, 84): about 105 to
+    115 position frames a second a device in cells, about 945 in one group. The harness has
+    run one cell of 8.
 20. **(Rev 9) Rule on blockage tolerance** (findings 70, 71): accept the one-period loss of
     about 2 %, or take a fourth copy with a larger ledger; no three-copy spacing does both.
 21. **(Rev 9) Rule on the relay hop** (findings 67 to 69): accept one-erasure protection for
     a participant one hop out, or forbid relayed members in a match.
 22. **(Rev 9) Rule on the marker cap at 64** (findings 72, 73): 50 items in 10 s, about 125
     in 25 s with no codec change, or more with a split barrier.
-23. **(Rev 9) Carry the session-wide sequence number in the summary** (finding 75, A41) if
-    cells are kept.
+23. **(Rev 9) Rule on the session-wide sequence number** (findings 75, 87, 88, A41): drop
+    it and require every input to be session-wide, or keep it (3 to 4 B) to allow cell-only
+    inputs. If kept, rule on its place on the wire (inside `hs`, as built, or its own
+    field) and teach the Rust codec the form.
+24. **(Rev 9) Exercise a change of cell during a lockstep string** (finding 86).

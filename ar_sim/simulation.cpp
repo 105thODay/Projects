@@ -1572,18 +1572,20 @@ void Simulation::Forward(Node& aNode, const Frame& aFrame)
    mResult.forwardHigh = std::max(mResult.forwardHigh, static_cast<long>(aNode.mForwardPending.size()));
 }
 
-void Simulation::MarkReceived(Node& aNode, int aOwner, int64_t aSeq)
+void Simulation::MarkReceived(Node& aNode, int aOwner, int64_t aSeq, bool aWide)
 {
-   RemoteOwner& remote = aNode.mRemote[static_cast<size_t>(aOwner)];
-   if (aSeq <= remote.mContig)
+   RemoteOwner&       remote = aNode.mRemote[static_cast<size_t>(aOwner)];
+   int64_t&           contig = aWide ? remote.mWideContig : remote.mContig;
+   std::set<int64_t>& beyond = aWide ? remote.mWideBeyond : remote.mBeyond;
+   if (aSeq <= contig)
    {
       return;
    }
-   remote.mBeyond.insert(aSeq);
-   while (!remote.mBeyond.empty() && *remote.mBeyond.begin() == remote.mContig + 1)
+   beyond.insert(aSeq);
+   while (!beyond.empty() && *beyond.begin() == contig + 1)
    {
-      remote.mContig += 1;
-      remote.mBeyond.erase(remote.mBeyond.begin());
+      contig += 1;
+      beyond.erase(beyond.begin());
    }
 }
 
@@ -1649,7 +1651,16 @@ void Simulation::ApplyEvent(Node& aNode, const Frame& aFrame)
    entity.mDeleted  = (record.mEntityOp == EntityOp::cDELETE);
    aNode.mDedup.insert(record.mUid);
    aNode.mDedupOrder.push_back(std::make_pair(mNow, record.mUid));
-   MarkReceived(aNode, aFrame.mOrigin, OtherCell(aNode, aFrame.mOrigin) ? record.mWideSeq : static_cast<int64_t>(aFrame.mEventIndex) + 1);
+   // Rev 9: a receiver keeps two counts for each owner. The cell count covers every input and is kept by
+   // whoever hears the owner's cell; the session-wide count covers session-wide inputs and is kept by all.
+   if (mConfig.mWidePct == 0 || mConfig.mCells <= 1 || aNode.mCell == record.mCell || aNode.mSecondCell == record.mCell)
+   {
+      MarkReceived(aNode, aFrame.mOrigin, static_cast<int64_t>(aFrame.mEventIndex) + 1);
+   }
+   if (record.mWideSeq > 0)
+   {
+      MarkReceived(aNode, aFrame.mOrigin, record.mWideSeq, true);
+   }
 
    if (record.mFirstObligation < 0)
    {
@@ -1865,6 +1876,7 @@ CotMessage Simulation::Message(const Node& aNode, const Frame& aFrame) const
    }
    case MessageKind::cCONTROL:
       message.mHighestSequence  = aFrame.mSummaryComplete;
+      message.mWideSequence     = (mConfig.mWidePct > 0 && mConfig.mCells > 1) ? aFrame.mSummaryWide : -1;
       message.mClockOffsetUs    = (static_cast<int64_t>(aFrame.mSender) * 7919) % 2000 - 1000;   // synthetic
       message.mMembershipEpoch  = 1;
       message.mAckOwner         = aNode.mAckOwner;
@@ -1972,7 +1984,7 @@ bool Simulation::CheckWire(const Frame& aFrame, std::string& aError) const
              message.mSampleUs == expected.mSampleUs;
       break;
    case MessageKind::cCONTROL:
-      same = same && message.mHighestSequence == expected.mHighestSequence && message.mCalibrationEpoch == expected.mCalibrationEpoch;
+      same = same && message.mHighestSequence == expected.mHighestSequence && message.mWideSequence == expected.mWideSequence && message.mCalibrationEpoch == expected.mCalibrationEpoch;
       break;
    case MessageKind::cREPAIR_REQUEST:
       same = same && message.mRequestOwner == expected.mRequestOwner && message.mMissing == expected.mMissing;
@@ -2161,45 +2173,60 @@ void Simulation::OnControl(Node& aNode, const Frame& aFrame)
          Schedule(mNow + FromUs(cMOVE_GRACE_US), EventKind::cMOVE, 0, 3);
       }
    }
-   RemoteOwner&  remote  = aNode.mRemote[static_cast<size_t>(aFrame.mOrigin)];
-   const bool    other   = OtherCell(aNode, aFrame.mOrigin);
-   const int64_t summary = other ? aFrame.mSummaryWide : aFrame.mSummaryComplete;   // another cell's owner: its session-wide numbering
+   RemoteOwner& remote   = aNode.mRemote[static_cast<size_t>(aFrame.mOrigin)];
+   const bool   tiers    = (mConfig.mWidePct > 0 && mConfig.mCells > 1);
+   const int    cell     = aFrame.mCell;             // the owner's cell when it sent this summary
+   const bool   cellMate = (!tiers || aNode.mCell == cell || aNode.mSecondCell == cell);
+   // Ask for what a summary shows missing, in one numbering. A gap must outlive one summary before it is asked for.
+   auto ask = [&](int64_t aSummary, int64_t aContig, const std::set<int64_t>& aBeyond, SimTime& aGapSince, SimTime& aLastRequest, bool aWide)
+   {
+      if (aSummary <= aContig)
+      {
+         aGapSince = -1;
+         return;
+      }
+      if (aGapSince < 0)
+      {
+         aGapSince = mNow;                           // a copy may still be in flight
+         return;
+      }
+      if (aLastRequest >= 0 && mNow - aLastRequest < FromUs(cREREQUEST_US))
+      {
+         return;
+      }
+      RepairRequest request;
+      request.mOwner = aFrame.mOrigin;
+      request.mWide  = aWide;
+      for (int64_t seq = aContig + 1; seq <= aSummary && static_cast<int>(request.mMissing.size()) < cMAX_REQUESTED; ++seq)
+      {
+         if (aBeyond.count(seq) == 0)
+         {
+            request.mMissing.push_back(seq);
+         }
+      }
+      if (!request.mMissing.empty())
+      {
+         aLastRequest = mNow;
+         aNode.mRepairRequests.push_back(request);
+      }
+   };
+   if (tiers && !(cellMate && remote.mJoined))
+   {
+      // Rev 9: outside the owner's cell, or not yet joined to it, the session-wide count is the one that can be checked.
+      ask(aFrame.mSummaryWide, remote.mWideContig, remote.mWideBeyond, remote.mWideGapSince, remote.mWideLastRequest, true);
+   }
+   if (!cellMate)
+   {
+      return;
+   }
    if (!remote.mJoined)
    {
       // Rev 8: the first summary from an owner met mid-session sets the floor; its earlier inputs are not repaired.
       remote.mJoined = true;
-      remote.mContig = std::max(remote.mContig, summary);
+      remote.mContig = std::max(remote.mContig, aFrame.mSummaryComplete);
       return;
    }
-   if (summary <= remote.mContig)
-   {
-      remote.mGapSince = -1;
-      return;
-   }
-   if (remote.mGapSince < 0)
-   {
-      remote.mGapSince = mNow;                       // a copy may still be in flight: ask only if the gap outlives one summary
-      return;
-   }
-   if (remote.mLastRequest >= 0 && mNow - remote.mLastRequest < FromUs(cREREQUEST_US))
-   {
-      return;
-   }
-   RepairRequest request;
-   request.mOwner = aFrame.mOrigin;
-   request.mWide  = other;
-   for (int64_t seq = remote.mContig + 1; seq <= summary && static_cast<int>(request.mMissing.size()) < cMAX_REQUESTED; ++seq)
-   {
-      if (remote.mBeyond.count(seq) == 0)
-      {
-         request.mMissing.push_back(seq);
-      }
-   }
-   if (!request.mMissing.empty())
-   {
-      remote.mLastRequest = mNow;
-      aNode.mRepairRequests.push_back(request);
-   }
+   ask(aFrame.mSummaryComplete, remote.mContig, remote.mBeyond, remote.mGapSince, remote.mLastRequest, false);
 }
 
 void Simulation::OnRepairRequest(Node& aNode, const Frame& aFrame)

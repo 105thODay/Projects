@@ -127,6 +127,23 @@ namespace
                      static_cast<long long>(aResult.moverMaxRolling));
       }
 
+      if (aConfig.mMoveHear != 0)
+      {
+         std::printf("move: switch %.1f ms after it began to listen  newCellJoined %ld  summariesToNewCell %ld\n",
+                     static_cast<double>(aResult.moveSwitchUs) / 1000.0, aResult.moveJoinedAtSwitch, aResult.moveSummaries);
+      }
+      if (aConfig.mWidePct > 0)
+      {
+         std::printf("wide: owed %ld late %ld unapplied %ld  worst %.3f ms  requests %ld\n", aResult.wideOwed, aResult.wideLate,
+                     aResult.wideUnapplied, static_cast<double>(aResult.wideWorst) / (TimeUnit::cPER_S / 1000.0), aResult.wideRequests);
+      }
+      if (aConfig.mFarNode != 0)
+      {
+         std::printf("far: relays %ld  owed %ld late %ld  worst %.3f ms  farStateAge(P50/P95/max) %.1f/%.1f/%.1f ms\n",
+                     aResult.radioRelays, aResult.farOwed, aResult.farLate, static_cast<double>(aResult.farWorst) / (TimeUnit::cPER_S / 1000.0),
+                     Percentile(aResult.farAge, 0.50), Percentile(aResult.farAge, 0.95), Percentile(aResult.farAge, 1.00));
+      }
+
       std::printf("integrity: dedupSuppressed %ld  revisionRejected %ld  staleStateRejected %ld  replayRejected %ld  unauthorizedRejected %ld"
                   "  resurrections %ld  unauthorizedApplied %ld  repair(requests/frames) %ld/%ld  recovery(max) %s ms  unrecovered %ld\n",
                   aResult.dedupSuppressed, aResult.revisionRejected, aResult.rollbackPrevented, aResult.replayRejected, aResult.unauthorizedRejected,

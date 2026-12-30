@@ -167,9 +167,21 @@ struct DoeConfig
    int64_t mWifiVoice             = 1;               // 1: urgent and control at AC_VO, the rest at AC_BE; 0: all at AC_BE
    int64_t mChargeMac             = 1;               // 1: MAC framing and every retry count against NET-002, as the profile says
 
+   // Copy spacing (Rev 8): send opportunities between the first and second copy, and between the second and third
+   int64_t mCopyGap2              = 1;
+   int64_t mCopyGap3              = 1;
+
+   // Multi-hop (Rev 8): 1 = participant 0 is out of the others' range and reaches them only through participant 1's radio
+   int64_t mFarNode               = 0;
+
+   // Session-wide inputs (Rev 8): this share of inputs, in percent, is owed to every participant, not only the owner's cell
+   int64_t mWidePct               = 0;
+   int64_t mRepairCommon          = 0;               // 1 = a session-wide input is repaired once, to the session group, whoever asked; 2 = every input, to its group
+
    // Two tiers and a cell change (Rev 8)
    int64_t mSessionMilliHz        = 0;               // session tier: a coarse position to every participant, whatever the cell; 0: none
    int64_t mMoveAtS               = 0;               // > 0 with cells: participant 0 moves from cell 0 to cell 1 at this time
+   int64_t mMoveHear              = 0;               // 1 = no timer: it switches once it has heard a summary from every member of the new cell
    int64_t mMoveOverlapMs         = 2000;            // it listens and sends state to both cells this long; inputs switch cell halfway
 
    // MANET radio as a black box (Rev 8)

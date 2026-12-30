@@ -246,9 +246,13 @@ Simulation::Simulation(const DoeConfig& aConfig)
       const SimTime start   = mConfig.mMoveAtS * TimeUnit::cPER_S;
       const SimTime overlap = FromUs(mConfig.mMoveOverlapMs * 1000);
       Schedule(start, EventKind::cMOVE, 0, 0);
-      Schedule(start + overlap / 2, EventKind::cMOVE, 0, 1);
-      Schedule(start + overlap, EventKind::cMOVE, 0, 2);
-      Schedule(start + overlap + FromUs(cMOVE_GRACE_US), EventKind::cMOVE, 0, 3);
+      if (mConfig.mMoveHear == 0)
+      {
+         Schedule(start + overlap / 2, EventKind::cMOVE, 0, 1);
+         Schedule(start + overlap, EventKind::cMOVE, 0, 2);
+         Schedule(start + overlap + FromUs(cMOVE_GRACE_US), EventKind::cMOVE, 0, 3);
+      }
+      mMoverHeard.assign(mNodes.size(), 0);
    }
 
    // Rev 6: encoded wire, motion and alignment. Each has its own random stream, so the
@@ -460,9 +464,11 @@ void Simulation::OnInput(Node& aNode)
       // NET-017: the required recipient set is frozen here, at onset, whatever the links do next.
       const int     first   = static_cast<int>(mObligations.size());
       const int64_t inputId = mNextInputId++;
+      const bool    wide    = WideInput(inputId);
       for (const Node& other : mNodes)
       {
-         if (other.mId == aNode.mId || (other.mCell != aNode.mCell && !(other.mSecondCell == aNode.mCell && other.mSecondOwed)))
+         if (other.mId == aNode.mId ||
+             (!wide && other.mCell != aNode.mCell && !(other.mSecondCell == aNode.mCell && other.mSecondOwed)))
          {
             continue;
          }
@@ -570,6 +576,12 @@ int Simulation::AddEvent(Node& aNode, int aEntityOp, int64_t aEntityUid, SimTime
    record.mJobsOutstanding = 0;
    record.mBlockArmed      = false;
    const int index = static_cast<int>(aNode.mEvents.size());
+   if (aFirstObligation >= 0 && static_cast<size_t>(aFirstObligation) < mObligations.size() &&
+       WideInput(mObligations[static_cast<size_t>(aFirstObligation)].mInputId))
+   {
+      aNode.mWideEvents.push_back(index);            // session-wide events are numbered apart: other cells see only these
+      record.mWideSeq = static_cast<int64_t>(aNode.mWideEvents.size());
+   }
 
    if (mMotion)
    {
@@ -618,6 +630,11 @@ void Simulation::FinishJob(Node& aNode, int aEvent)
              aNode.mEvents[static_cast<size_t>(aNode.mCompleteSeq)].mJobsOutstanding == 0)
       {
          aNode.mCompleteSeq += 1;                    // the summary a control frame carries
+      }
+      while (aNode.mWideComplete < static_cast<int64_t>(aNode.mWideEvents.size()) &&
+             aNode.mEvents[static_cast<size_t>(aNode.mWideEvents[static_cast<size_t>(aNode.mWideComplete)])].mJobsOutstanding == 0)
+      {
+         aNode.mWideComplete += 1;
       }
    }
 }
@@ -715,7 +732,27 @@ bool Simulation::Hears(const Frame& aFrame, int aRecipient) const
 {
    const Node& node = mNodes[static_cast<size_t>(aRecipient)];
    const int   cell = CellOf(aFrame);
+   if (aFrame.mWide)
+   {
+      return true;
+   }
+   if (aFrame.mEventIndex >= 0 && aFrame.mOp != FrameOp::cTAKEOVER &&
+       mNodes[static_cast<size_t>(aFrame.mOrigin)].mEvents[static_cast<size_t>(aFrame.mEventIndex)].mWideSeq > 0)
+   {
+      return true;                                   // a session-wide event, its copies and its repairs
+   }
    return aFrame.mSession || node.mCell == cell || node.mSecondCell == cell;
+}
+
+// Rev 8: a fixed share of inputs is session-wide, chosen by the input's number so the choice disturbs no random stream.
+bool Simulation::WideInput(int64_t aInputId) const
+{
+   return mConfig.mWidePct > 0 && mConfig.mCells > 1 && ((aInputId * 2654435761LL) >> 7) % 100 < mConfig.mWidePct;
+}
+
+bool Simulation::OtherCell(const Node& aNode, int aOwner) const
+{
+   return mConfig.mWidePct > 0 && mConfig.mCells > 1 && mNodes[static_cast<size_t>(aOwner)].mCell != aNode.mCell;
 }
 
 // An input's obligations sit together, one per recipient that heard its owner's cell at onset.
@@ -890,6 +927,8 @@ void Simulation::OnOpportunity(Node& aNode)
    {
       Frame frame = NewFrame(aNode, FrameClass::cCONTROL, FrameOp::cREPAIR_REQUEST, aNode.mRepairRequests.front().mOwner, requestBits);
       frame.mMissing = aNode.mRepairRequests.front().mMissing;
+      frame.mWide    = aNode.mRepairRequests.front().mWide;
+      mResult.wideRequests += frame.mWide ? 1 : 0;
       if (!Admit(aNode, FrameClass::cCONTROL, Prepare(aNode, frame)))
       {
          break;
@@ -906,6 +945,8 @@ void Simulation::OnOpportunity(Node& aNode)
       }
       Frame frame = NewFrame(aNode, FrameClass::cCONTROL, FrameOp::cCONTROL_FIXTURE, aNode.mFixtureTargets[slot], mConfig.mControlBits);
       frame.mSummaryComplete = aNode.mCompleteSeq;
+      frame.mSummaryWide     = aNode.mWideComplete;
+      frame.mWide            = (mConfig.mWidePct > 0 && mConfig.mCells > 1);   // the summary goes to the session group
       if (!mAlign.empty())
       {
          const Alignment& alignment = mAlign[static_cast<size_t>(aNode.mId)];
@@ -917,6 +958,17 @@ void Simulation::OnOpportunity(Node& aNode)
          aNode.mControlLastSent[slot] = mNow;
          others.push_back(frame);
          aNode.mPendingControl[slot] = 0;
+         if (mConfig.mMoveHear != 0 && aNode.mId == 0 && aNode.mSecondCell >= 0 && !mMoveSwitched)
+         {
+            // Rev 8: while it listens to the new cell, the mover's summary goes there too, so the new cell knows it before its inputs arrive.
+            Frame copy = frame;
+            copy.mCell = aNode.mSecondCell;
+            if (Admit(aNode, FrameClass::cCONTROL, copy.mBits))
+            {
+               others.push_back(copy);
+               mResult.moveSummaries += 1;
+            }
+         }
       }
    }
    // A new calibration epoch is announced at once, as control traffic (Rev 6).
@@ -964,7 +1016,8 @@ void Simulation::OnOpportunity(Node& aNode)
       urgent.push_back(frame);
       aNode.mPendingUrgentBits -= record.mWireBits;
       job.mCopiesSent   += 1;
-      job.mNextEligible  = mNow + mPeriod;
+      const int64_t gap  = (job.mCopiesSent == 1) ? mConfig.mCopyGap2 : (job.mCopiesSent == 2) ? mConfig.mCopyGap3 : 1;
+      job.mNextEligible  = mNow + mPeriod * gap;
    }
 
    // Encode urgent frames first so their starts are not pushed by lower classes.
@@ -1054,9 +1107,10 @@ void Simulation::OnOpportunity(Node& aNode)
          Encode(aNode, frame);
          pending.mPending  = false;
          pending.mLastSent = mNow;
-         if (aNode.mSecondCell >= 0)
+         if (aNode.mSecondCell >= 0 && (mConfig.mMoveHear == 0 || mMoveSwitched || mResult.moveSummaries >= 2))
          {
             // Rev 8: during a move the same state goes to the second cell as its own emission.
+            // A hearing-driven move sends its two summaries there first: they are what the switch waits on.
             Frame copy = frame;
             copy.mCell = aNode.mSecondCell;
             if (Admit(aNode, FrameClass::cSTATE, copy.mBits))
@@ -1151,6 +1205,22 @@ void Simulation::OnEncodeDone(Node& aNode, Frame aFrame)
    TryGrant();
 }
 
+// Rev 8 multi-hop: participant 1's radio forwards a frame it heard. The forward waits out that
+// radio's latency behind the radio's own frames, then takes its turn on the channel.
+void Simulation::RadioRelay(const Frame& aFrame, int aKind)
+{
+   Node&         relay = mNodes[1];
+   Frame         copy  = aFrame;
+   const double  mean  = static_cast<double>(FromUs(mConfig.mManetLatencyUs));
+   const double  draw  = Unit(mRngWifi);
+   const SimTime delay = (mConfig.mManetTail == 0) ? static_cast<SimTime>(2.0 * mean * draw)
+                                                   : static_cast<SimTime>(-mean * std::log(1.0 - draw));
+   copy.mRadioRelay  = aKind;
+   relay.mManetReady = std::max(relay.mManetReady, mNow + delay);
+   mResult.radioRelays += 1;
+   ScheduleFrame(relay.mManetReady, EventKind::cMANET_READY, relay.mId, copy);
+}
+
 // One collision domain, half duplex: one emission at a time, granted to the
 // frame that has waited longest (ties to the lowest node id). No collisions.
 void Simulation::TryGrant()
@@ -1173,7 +1243,15 @@ void Simulation::TryGrant()
    }
    Frame frame = chosen->mMac.front();
    chosen->mMac.pop_front();
-   StartEmission(*chosen, frame);
+   if (frame.mRadioRelay != 0)
+   {
+      frame.mTxId    = mNextTxId++;                  // the radio forwards below the application: no NET-002 charge
+      frame.mTxStart = mNow;
+   }
+   else
+   {
+      StartEmission(*chosen, frame);
+   }
    frame.mTxEnd = mNow + (static_cast<int64_t>(frame.mBits) * TimeUnit::cPER_S + mConfig.mPhyBps - 1) / mConfig.mPhyBps;
    mMediumBusy  = true;
    mTransmitter = chosen->mId;
@@ -1306,6 +1384,8 @@ void Simulation::OnTxEnd(Frame aFrame)
 
    std::string recipients;
    std::string drops;
+   const bool  far        = (mConfig.mFarNode != 0 && mConfig.mChannel == Channel::cMANET && mNodes.size() >= 3 && aFrame.mNextHop < 0);
+   bool        relayHeard = false;
    for (const Node& node : mNodes)
    {
       const int id = node.mId;
@@ -1313,7 +1393,32 @@ void Simulation::OnTxEnd(Frame aFrame)
       {
          continue;
       }
+      if (far)
+      {
+         // Participant 0 hears only participant 1's radio, and only that radio hears participant 0.
+         const bool reaches = (aFrame.mRadioRelay == 1) ? (id == 0)
+                            : (aFrame.mRadioRelay == 2) ? (id > 1)
+                            : (aFrame.mSender == 0)     ? (id == 1)
+                            :                             (id != 0 || aFrame.mSender == 1);
+         if (!reaches)
+         {
+            continue;
+         }
+      }
+      const size_t before = drops.size();
       Deliver(aFrame, id, aFrame.mTxEnd, recipients, drops);
+      relayHeard = relayHeard || (id == 1 && drops.size() == before);
+   }
+   if (far && aFrame.mRadioRelay == 0 && relayHeard)
+   {
+      if (aFrame.mSender == 0)
+      {
+         RadioRelay(aFrame, 2);
+      }
+      else if (Hears(aFrame, 0))
+      {
+         RadioRelay(aFrame, 1);
+      }
    }
    if (mTrace.Enabled())
    {
@@ -1544,7 +1649,7 @@ void Simulation::ApplyEvent(Node& aNode, const Frame& aFrame)
    entity.mDeleted  = (record.mEntityOp == EntityOp::cDELETE);
    aNode.mDedup.insert(record.mUid);
    aNode.mDedupOrder.push_back(std::make_pair(mNow, record.mUid));
-   MarkReceived(aNode, aFrame.mOrigin, static_cast<int64_t>(aFrame.mEventIndex) + 1);
+   MarkReceived(aNode, aFrame.mOrigin, OtherCell(aNode, aFrame.mOrigin) ? record.mWideSeq : static_cast<int64_t>(aFrame.mEventIndex) + 1);
 
    if (record.mFirstObligation < 0)
    {
@@ -1624,6 +1729,10 @@ void Simulation::ApplyState(Node& aNode, const Frame& aFrame)
       {
          const SimTime instant = remote.mStateArrival + ((2 * sample + 1) * (mNow - remote.mStateArrival)) / (2 * cSTATE_AGE_SAMPLES);
          (remote.mStateSession ? mResult.sessionAge : mResult.stateAge).push_back(instant - remote.mStateSample);
+         if (mConfig.mFarNode != 0 && !remote.mStateSession && (aNode.mId == 0 || aFrame.mOrigin == 0) && aNode.mId + aFrame.mOrigin != 1)
+         {
+            mResult.farAge.push_back(instant - remote.mStateSample);
+         }
       }
    }
    remote.mStateRevision = aFrame.mRevision;
@@ -2029,15 +2138,40 @@ void Simulation::OnControl(Node& aNode, const Frame& aFrame)
    {
       return;
    }
-   RemoteOwner& remote = aNode.mRemote[static_cast<size_t>(aFrame.mOrigin)];
+   if (mConfig.mMoveHear != 0 && aNode.mId == 0 && aNode.mSecondCell == 1 && !mMoveSwitched &&
+       mNodes[static_cast<size_t>(aFrame.mOrigin)].mCell == 1)
+   {
+      // Rev 8: the mover switches its inputs when every member of the new cell has been heard and two of its own summaries have gone there.
+      mMoverHeard[static_cast<size_t>(aFrame.mOrigin)] = 1;
+      bool all = (mResult.moveSummaries >= 2);
+      for (const Node& node : mNodes)
+      {
+         all = all && (node.mCell != 1 || mMoverHeard[static_cast<size_t>(node.mId)] != 0);
+      }
+      if (all)
+      {
+         mMoveSwitched = true;
+         mResult.moveSwitchUs = static_cast<long>((mNow - mConfig.mMoveAtS * TimeUnit::cPER_S) / (TimeUnit::cPER_S / 1000000));
+         for (const Node& node : mNodes)
+         {
+            mResult.moveJoinedAtSwitch += (node.mCell == 1 && node.mRemote[0].mJoined) ? 1 : 0;
+         }
+         Schedule(mNow, EventKind::cMOVE, 0, 1);     // inputs and summaries go to the new cell
+         Schedule(mNow, EventKind::cMOVE, 0, 2);     // departure announced in the same instant
+         Schedule(mNow + FromUs(cMOVE_GRACE_US), EventKind::cMOVE, 0, 3);
+      }
+   }
+   RemoteOwner&  remote  = aNode.mRemote[static_cast<size_t>(aFrame.mOrigin)];
+   const bool    other   = OtherCell(aNode, aFrame.mOrigin);
+   const int64_t summary = other ? aFrame.mSummaryWide : aFrame.mSummaryComplete;   // another cell's owner: its session-wide numbering
    if (!remote.mJoined)
    {
       // Rev 8: the first summary from an owner met mid-session sets the floor; its earlier inputs are not repaired.
       remote.mJoined = true;
-      remote.mContig = std::max(remote.mContig, aFrame.mSummaryComplete);
+      remote.mContig = std::max(remote.mContig, summary);
       return;
    }
-   if (aFrame.mSummaryComplete <= remote.mContig)
+   if (summary <= remote.mContig)
    {
       remote.mGapSince = -1;
       return;
@@ -2053,7 +2187,8 @@ void Simulation::OnControl(Node& aNode, const Frame& aFrame)
    }
    RepairRequest request;
    request.mOwner = aFrame.mOrigin;
-   for (int64_t seq = remote.mContig + 1; seq <= aFrame.mSummaryComplete && static_cast<int>(request.mMissing.size()) < cMAX_REQUESTED; ++seq)
+   request.mWide  = other;
+   for (int64_t seq = remote.mContig + 1; seq <= summary && static_cast<int>(request.mMissing.size()) < cMAX_REQUESTED; ++seq)
    {
       if (remote.mBeyond.count(seq) == 0)
       {
@@ -2071,15 +2206,34 @@ void Simulation::OnRepairRequest(Node& aNode, const Frame& aFrame)
 {
    for (int64_t seq : aFrame.mMissing)
    {
-      const int event = static_cast<int>(seq) - 1;
+      int event = static_cast<int>(seq) - 1;
+      if (aFrame.mWide)
+      {
+         if (seq < 1 || seq > static_cast<int64_t>(aNode.mWideEvents.size()))
+         {
+            continue;
+         }
+         event = aNode.mWideEvents[static_cast<size_t>(seq - 1)];
+      }
       if (event < 0 || event >= static_cast<int>(aNode.mEvents.size()))
       {
          continue;
       }
+      EventRecord& record = aNode.mEvents[static_cast<size_t>(event)];
+      const bool   common = (mConfig.mRepairCommon == 2 || (mConfig.mRepairCommon != 0 && record.mWideSeq > 0));
+      if (common)
+      {
+         // One repair to the session group answers every participant that missed it; later requests for the same loss are already served.
+         if (record.mLastRepair >= 0 && mNow - record.mLastRepair < FromUs(cREREQUEST_US))
+         {
+            continue;
+         }
+         record.mLastRepair = mNow;
+      }
       bool queued = false;
       for (const RepairJob& job : aNode.mRepairJobs)
       {
-         if (job.mEvent == event && job.mRecipient == aFrame.mOrigin)
+         if (job.mEvent == event && job.mRecipient == (common ? -1 : aFrame.mOrigin))
          {
             queued = true;
             break;
@@ -2089,7 +2243,7 @@ void Simulation::OnRepairRequest(Node& aNode, const Frame& aFrame)
       {
          RepairJob job;
          job.mEvent     = event;
-         job.mRecipient = aFrame.mOrigin;
+         job.mRecipient = common ? -1 : aFrame.mOrigin;
          aNode.mRepairJobs.push_back(job);
       }
    }
@@ -2271,6 +2425,20 @@ void Simulation::Finish()
                outcome = "late_correct";
             }
          }
+      }
+      if (mConfig.mWidePct > 0 && mNodes[static_cast<size_t>(obligation.mOrigin)].mCell != mNodes[static_cast<size_t>(obligation.mRecipient)].mCell)
+      {
+         mResult.wideOwed      += 1;
+         mResult.wideLate      += (std::string(outcome) != "on_time_correct") ? 1 : 0;
+         mResult.wideUnapplied += (obligation.mApplyCount == 0) ? 1 : 0;
+         mResult.wideWorst      = std::max(mResult.wideWorst, latency);
+      }
+      if (mConfig.mFarNode != 0 && (obligation.mOrigin == 0 || obligation.mRecipient == 0) &&
+          obligation.mOrigin + obligation.mRecipient != 1)
+      {
+         mResult.farOwed += 1;
+         mResult.farLate += (std::string(outcome) != "on_time_correct") ? 1 : 0;
+         mResult.farWorst = std::max(mResult.farWorst, latency);
       }
       if (mConfig.mMoveAtS > 0 && (obligation.mOrigin == 0 || obligation.mRecipient == 0))
       {

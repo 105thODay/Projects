@@ -1,5 +1,6 @@
 # HANDOFF — Networked AR Renderer Networking Simulator (`ar_sim`)
 
+_Rev 9, 2026-12-30: eight follow-on studies on the MANET channel (player limits, a relay hop, copy spacing, retained-state sizing, session-wide inputs, cell size, channel reuse, a hearing-driven change of cell) and a proposed 64-participant configuration: one group of 64 with repair once to all, cells kept as the fallback (section 3g)._
 _Rev 8, 2026-12-30: 64 participants as eight multicast cells of 8; a MANET radio as a black-box channel built from the StreamCaster MINI 5200 data sheet, now the operating channel; a session tier that reaches every participant; a mid-match change of cell; the ICD's section 10 and the margin tests rerun on the MANET channel (section 3f). The access-point concept was retired on 30 December 2026._
 _Rev 7, 2026-11-13: the ideal medium again, with TAK Protocol v1 (lean) as the wire format for every run; the matrix, the human-input search, the 16-participant battery and the player-count limits rerun that way (section 3e)._
 _Rev 6: encoded-wire CoT in the simulator, serverless anchor sharing over the peer positioning function, an 802.11 access-point channel with contention and DTIM buffering, and the player-count limits rerun on it (section 3d)._
@@ -95,6 +96,11 @@ Rev 8 knobs, all off by default: `cells=<n>` (equal multicast groups on the one 
 instant per cell), `channel=manet` (with `phyBps manetLatencyUs manetTail`), `sessionHz` (the session tier), and
 `moveAtS moveOverlapMs` (participant 0 changes cell).
 
+Rev 9 knobs, all off by default: `copyGap2 copyGap3` (send opportunities between copies), `farNode=1` (participant 0
+reaches the others only through participant 1's radio), `widePct` (share of inputs owed to every participant),
+`repairCommon` (1 = a session-wide input is repaired once to the session group; 2 = every input, once to its group),
+and `moveHear=1` (the change of cell switches on hearing, not on a timer).
+
 ## 2. VERIFIED BASELINE — regression anchors
 
 1. `ar_sim analytic` ends `analytic checks: 0 failures` (12 timing vectors, 6 boundary
@@ -120,6 +126,8 @@ should match across compilers. That has not been confirmed on MSVC.
 6. (Rev 8) With the Rev 8 knobs off, anchors 1 to 5 and two 8-participant operating-point
    runs (ideal and access point, three seeds each) print the same lines as before the
    change; they were rechecked after every Rev 8 edit.
+7. (Rev 9) With the Rev 9 knobs off, six runs (ideal and MANET; two erasures, loss, blockage,
+   blackouts, a timed change of cell, and R1) print the same result lines as the Rev 8 build.
 
 ## 3. Results (97 run groups, 405 runs, about 25 s; full tables in `ar_summary.md`)
 
@@ -806,11 +814,134 @@ rows are void in that run: the channel argument sets the rate for every row.
 
 Not modeled in Rev 8: markers, deletes and the session record on the session tier; the
 session layer of `ar_device` (leader, admission, catch-up), which still runs one cell;
-cells above 8; cells out of range of each other; the radio's own loss.
+cells above 8; cells out of range of each other; the radio's own loss. Section 3g (Rev 9)
+takes up session-wide inputs, cell size and cells out of range.
 
 Sources: StreamCaster MINI 5200 (SM5200) data sheet, Silvus Technologies; a 559-radio
 Silvus demonstration reported an average latency under 45 ms in a loaded network
 (https://defenseadvancement.com/news/silvus-demonstrates-large-scale-tactical-mesh-radio-network).
+
+## 3g. Limits, a relay hop, session-wide inputs, cell size, channel reuse and a proposed 64-participant configuration (Rev 9)
+
+Eight follow-on studies on the MANET channel model (A35, A38), then the changes that cost no
+ledger put together. All runs use the November operating point with `channel=manet`,
+radio latency 0 to 14 ms unless a row says otherwise. Result tables: `limits_manet.md`,
+`multihop_manet.md`, `spacing_manet.md`, `wide_manet.md`, `cellsize_manet.md`,
+`reuse_manet.md`, `movehear_manet.md`, `free_items_manet.md`; each has its script in `tools/`.
+
+### Player-count limits (`limits_manet.md`; ladder 8 to 192, two 30 s seeds)
+
+65. **Normal play holds to 192 participants at 20 Mbit/s**, at 67 % busy, in one group or in
+    cells of 8, with or without two erasures. Airtime alone would run out near 280.
+66. **A simultaneous volley is what stops growth, not airtime.** Everyone firing at one
+    instant, or firing 7-pull strings in lockstep, holds to 128 with no injected loss and to
+    64 under two erasures, in one group or in cells. Cells of 8 raise the limit only when the
+    volley is per cell (192 or more for volleys, 128 for strings). At 100 Mbit/s every row
+    reaches 192 or more at 13 to 14 % busy. These rows ran without the session tier.
+
+### One participant out of range (`multihop_manet.md`; `farNode=1`; three 60 s seeds)
+
+67. **One radio relay hop costs about 12 ms.** Across the hop the bound holds clean (80 ms)
+    and with one erasure (92 ms); with two erasures 23 of 1,933 obligations (1.2 %) are late
+    at 102 ms. Pairs that do not cross the hop are untouched. Position age across the hop is
+    87 ms against 81. The result is the same at 64 participants in 8 cells (22 of 1,996).
+68. **With an exponential latency tail the hop fails**: 19 % late across the relay under two
+    erasures, and the relay's queue makes 3.6 % of the other pairs late as well.
+69. An application-layer relay is not an option: forwarding six members' state is
+    294 kbit/s, more than one NET-002 ledger.
+
+### Copy spacing against blockage (`spacing_manet.md`; `copyGap2`, `copyGap3`; 8 participants)
+
+70. **No three-copy spacing passes both blockage and two erasures.** Copies at opportunities
+    0-1-3 or 0-2-3 cut the one-period blockage loss from 1.8 % to 0.1 to 0.2 %, but the
+    two-erasure worst case lands at 100 to 101 ms (0.3 to 0.4 % late). 0-2-4 is 47 % late
+    under two erasures.
+71. **A fourth copy (0-1-2-3) clears a one-period blockage** and holds two erasures of the
+    first three copies at 90 ms. Its reserve is 117 kbit against 88, which raises position
+    age from 79 to 152 ms under the 200 kbit ledger. With three of four copies erased it is
+    0.3 % late at 101 ms.
+
+### Retained state at 64 participants (draft codec sizes; `cot_draft` example `session_sizes`)
+
+72. **The session record fits one datagram to about 110 participants**: 773 B at 64, 1,349 B
+    at 128 against the 1,200 B limit.
+73. **One snapshot barrier datagram holds about 135 retained items** (518 B at 50, 1,108 B at
+    125, 1,298 B at 150). The catch-up window is 0.2 s an item at 24 kbit/s: 50 items in 10 s,
+    125 in 25 s, 400 in 80 s. At 64 participants the cap can rise to about 125 with no codec
+    change; beyond that the barrier must be split.
+
+### Session-wide inputs (`wide_manet.md`; `widePct`, `repairCommon`; 64 in 8 cells)
+
+74. **Owing an input to every participant costs no airtime and no ledger.** A multicast
+    frame occupies the channel once whoever listens. With 10 % or 100 % of inputs
+    session-wide, two erasures stay at 90 ms and the channel at 24 to 25 % busy.
+75. **Another cell needs a second sequence number.** It sees only an owner's session-wide
+    inputs, so the summary carries a session-wide sequence beside the cell one, and the
+    summary goes to the session group.
+76. **Repair to each asker breaks down when everyone misses the same input.** After a shared
+    100 ms outage with every input session-wide, 63 participants ask each owner for the same
+    input: 36,246 requests, 4,693 repair frames, slowest input to effect 7.7 s. One repair to
+    the session group answers them all: 70 repair frames and 0.81 s. Scattered loss (3 % and
+    10 %) copes either way.
+
+### Cell size (`cellsize_manet.md`; 64 participants, two erasures, three 30 s seeds)
+
+77. **Every cell size passes at 20 Mbit/s, one group of 64 included.** Cells of 4, 8, 16, 32
+    and one group of 64 all keep normal input at 90 ms; per-cell strings are 90, 90, 91, 97
+    and 97 ms; all 64 firing at once is 97 to 99 ms in every layout. At 50 Mbit/s every entry
+    is 90 ms. Cell size does not change airtime. A larger cell costs volley margin, repair to
+    each asker (finding 76) and a longer wait to hear every member in a change of cell.
+
+### Cells out of range of each other (`reuse_manet.md`; two erasures, three 30 s seeds)
+
+78. **The channel needs about 2.5 Mbit/s for each cell of 8 within mutual range.** The lowest
+    rate that passes normal play, per-cell volleys and per-cell strings is 3 Mbit/s for one
+    cell, 5 for two, 10 for four and 20 for eight, each at 19 to 23 % busy. One cell alone
+    fails at 2 Mbit/s on volleys though the channel is 28 % busy. Cells out of range cannot
+    hear the session group directly; the session tier then crosses a relay (finding 67).
+
+### A change of cell driven by hearing (`movehear_manet.md`; `moveHear=1`; six 30 s seeds)
+
+79. **Hearing halves the move.** The mover sends its summary to the new cell while it
+    listens, switches its inputs once it has heard a summary from every member of the new
+    cell and sent two of its own, and leaves the old group 250 ms later. The switch comes
+    0.39 to 0.90 s after it begins to listen (median 0.55 s) through 10 % loss, against a
+    timed 1 s, and it is out of the old cell by 1.15 s against 2.25 s. No mover input is
+    late through 10 % loss. At 30 % loss the switch stretches to 1.23 s, and in one run one
+    new-cell member had not yet heard the mover at the switch.
+80. **The two summaries go before any state copy.** Without that order the second-cell state
+    copies used the budget first and the switch took 1.3 to 2.3 s.
+
+### The no-ledger-cost changes together (`free_items_manet.md`; 64 participants, 20 Mbit/s)
+
+| configuration | worst input to effect: normal / per-cell strings / all 64 at once | position age P95: cell / across cells | slowest recovery, 100 ms outage | busy |
+|---|---|---|---|---|
+| baseline: 8 cells, session 2 Hz, summaries 3 Hz | 90 / 90 / 98 ms | 78 / 501 ms | 0.84 s | 24 % |
+| A: one group of 64, summaries 5 Hz, repair to each asker | 90 / 98 / 98 ms | 78 ms to all | 5.60 s | 23 % |
+| **A2: one group of 64, summaries 5 Hz, repair once to all** | 90 / 98 / 98 ms | 78 ms to all | 0.54 s | 23 % |
+| B: 8 cells, all inputs session-wide, session 5 Hz, summaries 5 Hz | 90 / 90 / 97 ms | 106 / 264 ms | 0.57 s | 27 % |
+| B2: as B, summaries 3 Hz | 90 / 90 / 101 ms (63 of 181,440 late) | 84 / 242 ms | 0.81 s | 26 % |
+| B3: as B, session 3 Hz | 89 / 90 / 99 ms | 81 / 358 ms | 0.58 s | 26 % |
+
+81. **One group of 64 with repair once to all (A2) is the proposed 64-participant
+    configuration** where every participant is in range and the channel gives 20 Mbit/s or
+    more. Every participant gets every other's position at 78 ms and every input; recovery
+    after a shared outage is 0.54 s; airtime is the lowest of the six. It needs no cells, no
+    session tier, no second sequence number and no change-of-cell procedure. It needs the
+    once-to-all repair: with repair to each asker the same configuration takes 5.6 s (A).
+82. **A2 leaves 2 ms of volley margin** (96 to 98 ms where a per-cell volley is 90), and it
+    raises receive load to about 945 position frames a second a device, against about 105 in
+    a cell of 8 with the session tier. That receive load has not been run on the phones.
+83. **In cells, the faster session tier and the faster summaries compete for the same
+    82 kbit.** Both at 5 Hz raise in-cell position age from 78 to 106 ms (B). Take one: B3
+    keeps the cell at 81 ms with 0.58 s recovery; B2 brings position across cells to 242 ms
+    but put one all-64 volley input 1 ms over.
+84. **Cells remain the fallback** below 20 Mbit/s, where they contain volleys (findings 66,
+    78), and for groups out of range of each other.
+
+Not modeled in Rev 9: the session layer of `ar_device` (leader, admission, catch-up) at 64;
+receive load on the phones at 945 frames a second; a relay of the session group between
+out-of-range cells; the radio's own loss; narrower channel bandwidths' latency.
 
 ## 4. Requirement coverage
 
@@ -957,6 +1088,27 @@ Silvus demonstration reported an average latency under 45 ms in a loaded network
 - A38. **The MANET channel is the operating channel** (Rev 8). Reference runs pass
   `channel=manet phyBps=20000000`; the knob default stays `channel=ideal`, so the anchors
   hold, as A32 did for the wire format.
+- A39. **Radio relay** (`farNode=1`, Rev 9). Participant 0 hears only participant 1's radio,
+  and only that radio hears participant 0. The radio forwards each frame it heard, both
+  ways, below the application: no NET-002 charge, a second latency draw behind the relay's
+  own frames, a second turn on the channel. A frame the relay did not hear is not forwarded.
+- A40. **Copy spacing** (`copyGap2`, `copyGap3`, Rev 9). The second and third copies wait
+  that many send opportunities after the copy before; later copies wait one.
+- A41. **Session-wide inputs** (`widePct`, Rev 9). A fixed share of inputs, chosen by input
+  number so no random stream moves, is owed to every participant. Its copies and repairs are
+  heard by all. The owner numbers these inputs apart; with the knob on, summaries go to the
+  session group and carry that second number, and a participant of another cell tracks and
+  requests by it. The wire codec does not yet carry the second number (about 8 B).
+- A42. **Repair once to all** (`repairCommon`, Rev 9). The owner answers a request with one
+  frame to the group, and ignores further requests for that input for one re-request
+  interval. 1 applies it to session-wide inputs, 2 to every input.
+- A43. **Change of cell on hearing** (`moveHear=1`, Rev 9). As A37, but untimed: while it
+  listens, the mover's summary also goes to the new cell, ahead of any second-cell state
+  copy; it switches when it has heard a summary from every member of the new cell and sent
+  two of its own; departure is announced at the switch; it leaves the old group 250 ms later.
+- A44. **Proposed 64-participant configuration** (Rev 9; Proposed, not ruled). One group of
+  64, `controlHz=5 repairCommon=2`, on `channel=manet phyBps=20000000`. Cells with the
+  session tier (A34, A36) remain for lower rates and out-of-range groups.
 
 ## 6. Open items, priority order
 
@@ -1011,3 +1163,16 @@ concern the access point, retired on 30 December 2026; they stay for the record.
 16. **Burst loss at a matched mean**, and blockage sweeps between two and three copy
     periods, where the bounded claim ends.
 17. **Durable transactions and receipts** (section 04) are not modeled.
+18. **(Rev 9) Rule on the 64-participant configuration** (findings 81 to 84, A44): one group
+    of 64 with repair once to all, or cells with one of the two rate increases. If one
+    group, adopt repair once to all in the ICD and the session layer.
+19. **(Rev 9) Measure receive load on the phones at 64** (finding 82): about 945 position
+    frames a second a device in one group. The harness has run one cell of 8.
+20. **(Rev 9) Rule on blockage tolerance** (findings 70, 71): accept the one-period loss of
+    about 2 %, or take a fourth copy with a larger ledger; no three-copy spacing does both.
+21. **(Rev 9) Rule on the relay hop** (findings 67 to 69): accept one-erasure protection for
+    a participant one hop out, or forbid relayed members in a match.
+22. **(Rev 9) Rule on the marker cap at 64** (findings 72, 73): 50 items in 10 s, about 125
+    in 25 s with no codec change, or more with a split barrier.
+23. **(Rev 9) Carry the session-wide sequence number in the summary** (finding 75, A41) if
+    cells are kept.

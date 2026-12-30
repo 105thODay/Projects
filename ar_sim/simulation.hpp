@@ -62,6 +62,9 @@ struct Frame
    int                  mNextHop = -1;               // addressed receiver of this emission; -1 for a common emission
    int                  mFinalRecipient = -1;        // end recipient; -1 for a common emission
    int                  mHopIndex = 0;               // 0 for the owner's emission
+   bool                 mWide = false;               // Rev 8: heard by every participant (a session summary or a session-scope repair request)
+   int64_t              mSummaryWide = 0;            // Rev 8: owner's highest fully sent session-wide sequence
+   int                  mRadioRelay = 0;             // Rev 8: 0 the sender's own emission; 1 the relay radio's toward the far node; 2 from it
    int                  mCopyIndex = 0;              // urgent copy number
    int                  mEventIndex = -1;            // index into the origin's event list
    int                  mClaimedOwner = -1;          // TAKEOVER: the node claiming authority
@@ -104,6 +107,8 @@ struct EventRecord
    SimTime mReadyTime;                               // ready for scheduling
    int     mFirstObligation;                         // index of its first obligation; -1 when unscored
    int     mCell = 0;                                // Rev 8: the owner's cell at onset; every copy and repair goes there
+   SimTime mLastRepair = -1;                         // Rev 8: when its last common repair was queued
+   int64_t mWideSeq = 0;                             // Rev 8: its place among the owner's session-wide events; 0 for a cell event
    int     mJobsOutstanding;                         // urgent copy jobs not yet finished
    bool    mBlockArmed;                              // C0: its blockage window has started
    // Rev 6
@@ -190,6 +195,7 @@ struct RepairJob
 struct RepairRequest
 {
    int                  mOwner;
+   bool                 mWide = false;               // Rev 8: sequences are the owner's session-wide numbering
    std::vector<int64_t> mMissing;
 };
 
@@ -214,6 +220,8 @@ struct Node
    bool                       mSecondOwed = false;   // Rev 8: that cell's inputs are owed to it (false once its departure is announced)
    bool                       mSessionPending = false;
    SimTime                    mLastStateSample = 0;
+   std::vector<int>           mWideEvents;           // Rev 8: its session-wide events, by session-wide sequence
+   int64_t                    mWideComplete = 0;     // Rev 8: the session-wide summary
    SimTime                    mManetReady = 0;       // Rev 8: when this node's last frame left the radio's latency stage
    SimTime                    mLastEncodeStart;      // when that encoding started
    std::vector<SimTime>       mControlLastSent;      // per fixture slot: last control fixture admitted
@@ -276,8 +284,14 @@ struct RunResult
    std::vector<SimTime> stateAge;
    std::vector<SimTime> sessionAge;                  // Rev 8: age of the session-tier position on show
    long sessionFrames = 0, moveOwed = 0, moveLate = 0, moveStateCopies = 0;
+   long wideOwed = 0, wideLate = 0, wideUnapplied = 0, wideRequests = 0;   // Rev 8: session-wide obligations outside the owner's cell
+   SimTime wideWorst = 0;
+   long moveSwitchUs = -1, moveJoinedAtSwitch = 0, moveSummaries = 0;      // Rev 8: the hearing-driven cell change
+   long farOwed = 0, farLate = 0;                    // Rev 8: obligations to or from the out-of-range participant
+   SimTime farWorst = 0;
+   std::vector<SimTime> farAge;                      // state age across the relay hop
    int64_t moverMaxRolling = 0;
-   long urgentHighEvents = 0, macHigh = 0, forwardHigh = 0, relayDropped = 0;
+   long urgentHighEvents = 0, macHigh = 0, forwardHigh = 0, relayDropped = 0, radioRelays = 0;
    int64_t urgentHighBytes = 0;
    bool servicePass = false, profilePass = false, conditionalPass = false;
    // Rev 6: encoded wire
@@ -396,6 +410,11 @@ private:
    int  CellSize() const;                          // participants per cell; all of them when cells are off
    int  CellOf(const Frame& aFrame) const;         // the group an emission is addressed to
    bool Hears(const Frame& aFrame, int aRecipient) const;
+   void RadioRelay(const Frame& aFrame, int aKind);
+   bool WideInput(int64_t aInputId) const;
+   std::vector<char> mMoverHeard;                    // Rev 8: new-cell members whose summary the mover has heard since it began to listen
+   bool              mMoveSwitched = false;
+   bool OtherCell(const Node& aNode, int aOwner) const;
    int  ObligationCount(int aFirst) const;
    int  ObligationFor(int aFirst, int aRecipient) const;
    const char* LossReason(const Frame& aFrame, int aRecipient);

@@ -25,6 +25,8 @@ plt.rcParams.update({"font.family":"DejaVu Sans", "font.size":11,
 def save(fig, name):
     fig.savefig(name,metadata={"Date":None},facecolor="white")
     plt.close(fig)
+    # Keep Matplotlib's multiline paths free of trailing spaces in source control.
+    name.write_bytes(b"\n".join(line.rstrip() for line in name.read_bytes().splitlines()) + b"\n")
 
 def charts(root):
     r={key(x):x for x in records(root/'runs.csv')}

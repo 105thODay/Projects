@@ -1,0 +1,11 @@
+scenario,cost_ok,wire_ledger_ok,missing_delta,cell_delta_m,eligible_delta_pp,failures_delta,failure_delta_pp,urgent_ok,other_limits_ok
+primary,False,True,0,0.3614334,-0.3072156,6,8.213e-05,True,False
+mechanism,True,True,0,0.0,,0,0.0,True,True
+burst,False,True,0,0.037,-0.1679971,-2,-0.00027222,True,True
+loss10,False,True,0,-0.0566666,0.0174952,16,0.00217774,True,True
+outage,False,True,0,0.001,-0.3199481,0,0.0,True,True
+crowd,False,True,0,-0.4556667,-0.2065102,0,0.0,True,True
+erased,False,True,0,1.1646667,-0.8960186,0,0.0,True,False
+nav,False,True,0,0.342,-0.2247528,0,0.0,True,False
+navburst,False,True,0,0.9813334,-0.507975,-9,-0.00122498,True,False
+smooth,False,True,0,-0.0244667,-0.1731593,4,5.475e-05,True,True

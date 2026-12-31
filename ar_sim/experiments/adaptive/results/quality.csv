@@ -1,0 +1,5 @@
+scenario,seed,arm,slot,poor,opportunities,requests,request_pct
+nav,1001,C,2,0,10560,3441,32.58523
+nav,1001,C,2,1,960,318,33.125
+nav,1001,D,2,0,10560,3620,34.2803
+nav,1001,D,2,1,960,906,94.375

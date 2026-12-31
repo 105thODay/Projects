@@ -1,0 +1,452 @@
+//! The application interface: the HICD's calls, indications and refusal codes as Rust types.
+//!
+//! This module is an interface for review. Nothing implements `Calls` yet; `session` holds
+//! the logic for part of it and `ar_device` still drives that logic by schedule.
+//!
+//! The rules it follows (HICD section 2):
+//!
+//!   * A call returns at once, `Ok` or a `Refusal`. It never blocks and never waits on the
+//!     network. The network effect follows and reports back through an `Indication`.
+//!   * A refusal is not an indication: the caller learns it from the return value.
+//!   * The core owns time. The 90 Hz send opportunities and the ledger do not depend on the
+//!     caller's frame rate, so a game and an event-driven plugin use the same calls.
+//!   * The core carries no game words. An urgent input is a payload the core does not read.
+//!
+//! Each item below names its HICD section and its status there. "Built" means `session` holds
+//! the logic today; "not built" means no code exists.
+
+use std::fmt;
+
+pub use cot_draft::ItemId;
+
+/// A session's identifier: eight hex digits on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SessionId(pub u32);
+
+/// A device's identifier: eight hex digits on the wire. It names a candidate before it holds
+/// a roster index, and the leader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Uid(pub u32);
+
+/// A roster index. The leader holds 0; indices are never reused (R16).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MemberIndex(pub u32);
+
+/// A cell, numbered from 0 in order of creation. A session holds at most `MAX_CELLS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CellId(pub u8);
+
+/// A marker: its creator's roster index and the event sequence that created it.
+pub type MarkerId = ItemId;
+
+/// UTC microseconds since 1970.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UtcMicros(pub i64);
+
+/// A WGS-84 position: degrees, degrees, meters above the ellipsoid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Position {
+    pub lat: f64,
+    pub lon: f64,
+    pub hae: f64,
+}
+
+/// Players in a session (Decided 30 December 2026).
+pub const MAX_PLAYERS: u32 = 64;
+/// Cells in a session (Decided 30 December 2026).
+pub const MAX_CELLS: u8 = 8;
+/// Members in a cell (configuration Decided; the limit itself Proposed, HICD D-21).
+pub const MAX_CELL_MEMBERS: u32 = 8;
+/// Retained items, live markers and tombstones together (Decided; kept at 64 players).
+pub const MARKER_CAP: usize = 50;
+
+/// Why a call was refused. One shared set (HICD section 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Refusal {
+    NotLeader,
+    NotMember,
+    SessionClosed,
+    RosterFull,
+    Capability,
+    LeaderAbsent,
+    NotReady,
+    MarkerCap,
+    UnknownMarker,
+    LedgerFull,
+    TooLate,
+    CellLimit,
+    CellFull,
+    UnknownCell,
+}
+
+impl Refusal {
+    /// Every code, in the HICD's order.
+    pub const ALL: [Refusal; 14] = [
+        Refusal::NotLeader,
+        Refusal::NotMember,
+        Refusal::SessionClosed,
+        Refusal::RosterFull,
+        Refusal::Capability,
+        Refusal::LeaderAbsent,
+        Refusal::NotReady,
+        Refusal::MarkerCap,
+        Refusal::UnknownMarker,
+        Refusal::LedgerFull,
+        Refusal::TooLate,
+        Refusal::CellLimit,
+        Refusal::CellFull,
+        Refusal::UnknownCell,
+    ];
+
+    /// The code as the HICD writes it.
+    pub fn code(self) -> &'static str {
+        match self {
+            Refusal::NotLeader => "NOT_LEADER",
+            Refusal::NotMember => "NOT_MEMBER",
+            Refusal::SessionClosed => "SESSION_CLOSED",
+            Refusal::RosterFull => "ROSTER_FULL",
+            Refusal::Capability => "CAPABILITY",
+            Refusal::LeaderAbsent => "LEADER_ABSENT",
+            Refusal::NotReady => "NOT_READY",
+            Refusal::MarkerCap => "MARKER_CAP",
+            Refusal::UnknownMarker => "UNKNOWN_MARKER",
+            Refusal::LedgerFull => "LEDGER_FULL",
+            Refusal::TooLate => "TOO_LATE",
+            Refusal::CellLimit => "CELL_LIMIT",
+            Refusal::CellFull => "CELL_FULL",
+            Refusal::UnknownCell => "UNKNOWN_CELL",
+        }
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+/// A reason the application supplies and the core carries without reading it (`refuse_join`,
+/// `close_session`, `remove_member`, `refuse_cell_change`). Its values are not yet ruled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reason(pub u16);
+
+/// Why a session ended (`on_session_dissolved`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dissolved {
+    /// The leader closed it.
+    Closed,
+    /// Its end time passed without an extension (HICD D-03, Proposed).
+    Expired,
+    /// This device lost the session.
+    Lost,
+}
+
+/// How a marker changed (`on_marker_changed`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkerChange {
+    Created,
+    Edited,
+    Deleted,
+}
+
+/// What the display does with a member's avatar (`on_member_freshness`; display only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Freshness {
+    Fresh,
+    /// Silent for 1 s: gray the avatar.
+    Stale,
+    /// Silent for 10 s: hide it.
+    Hidden,
+}
+
+/// The leader's answer to a join request (`on_admission`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission {
+    Admitted { index: MemberIndex, cell: CellId },
+    Refused(Reason),
+}
+
+/// The leader's answer on a change of cell (`on_cell_assignment`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellAssignment {
+    Assigned,
+    Refused(Reason),
+}
+
+/// One cell and its members, as the session record lists them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cell {
+    pub id: CellId,
+    pub members: Vec<MemberIndex>,
+}
+
+/// One roster entry. A departed member stays listed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RosterEntry {
+    pub index: MemberIndex,
+    pub uid: Uid,
+    pub departed: bool,
+}
+
+/// What the networking model tells the application (HICD section 6). Each is raised on the
+/// device that must act or know.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Indication {
+    /// Leader: a candidate asks to join. Proposed.
+    JoinRequest { candidate: Uid },
+    /// Candidate: the leader's answer. Decided (R14). Built, admission only.
+    Admission(Admission),
+    /// New member: inputs and every control but the marker controls unlock. Decided (D-05).
+    /// Built as one step with `MarkersReady`; the split is not built.
+    JoinReady,
+    /// New member: the marker controls unlock. Decided (D-05). Not built as its own step.
+    MarkersReady,
+    /// All members: a record revision changed the roster. Decided (R14). Built.
+    RosterChanged {
+        epoch: u32,
+        roster: Vec<RosterEntry>,
+    },
+    /// All members: a member fell silent or returned. Proposed (D-04). Not built.
+    MemberFreshness {
+        index: MemberIndex,
+        state: Freshness,
+    },
+    /// All members: a marker was created, edited or deleted. Decided (R18). Built, less edit.
+    MarkerChanged {
+        marker: MarkerId,
+        change: MarkerChange,
+    },
+    /// Leader: five minutes before expiry, then each minute. Decided (R15). Not built.
+    ExpiryWarning { minutes_left: u32 },
+    /// All members: the end time nears. Proposed (D-01). Not built.
+    SessionCountdown { seconds_left: u32 },
+    /// All members: a transfer revision arrived. Open (D-06). Not built.
+    LeadershipChanged { leader: Uid },
+    /// All members: close, expiry, or a lost session. Decided (R14, R15). Built, close only.
+    SessionDissolved(Dissolved),
+    /// All members: a cell was added or a cell's members changed. Proposed (D-19). Not built.
+    CellsChanged { cells: Vec<Cell> },
+    /// Leader: a member asks to change cell. Proposed (D-20). Not built.
+    CellChangeRequest { member: MemberIndex, cell: CellId },
+    /// The member concerned: the leader assigned it or refused its request. Proposed (D-20).
+    CellAssignment {
+        cell: CellId,
+        result: CellAssignment,
+    },
+    /// The mover: its inputs have switched to the new cell. Proposed (D-22). Not built.
+    CellChanged { cell: CellId },
+}
+
+impl Indication {
+    /// The HICD's name for this indication.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Indication::JoinRequest { .. } => "on_join_request",
+            Indication::Admission(_) => "on_admission",
+            Indication::JoinReady => "on_join_ready",
+            Indication::MarkersReady => "on_markers_ready",
+            Indication::RosterChanged { .. } => "on_roster_changed",
+            Indication::MemberFreshness { .. } => "on_member_freshness",
+            Indication::MarkerChanged { .. } => "on_marker_changed",
+            Indication::ExpiryWarning { .. } => "on_expiry_warning",
+            Indication::SessionCountdown { .. } => "on_session_countdown",
+            Indication::LeadershipChanged { .. } => "on_leadership_changed",
+            Indication::SessionDissolved(_) => "on_session_dissolved",
+            Indication::CellsChanged { .. } => "on_cells_changed",
+            Indication::CellChangeRequest { .. } => "on_cell_change_request",
+            Indication::CellAssignment { .. } => "on_cell_assignment",
+            Indication::CellChanged { .. } => "on_cell_changed",
+        }
+    }
+}
+
+/// Where the core delivers indications. One method, so a binding for another language wraps
+/// it in a callback or drains it into a queue the application polls.
+pub trait Indications {
+    fn indication(&mut self, indication: Indication);
+}
+
+/// The HICD's seventeen controls (sections 4 and 5). Every call returns at once.
+pub trait Calls {
+    // Leader controls (HICD section 4).
+
+    /// 4.1. Any device not in a session; it becomes leader at index 0 and the first member of
+    /// cell 0. `capacity` runs from 2 to `MAX_PLAYERS`. Built for one group; cell 0 not built.
+    fn create_session(&mut self, end_time: UtcMicros, capacity: u32) -> Result<SessionId, Refusal>;
+
+    /// 4.2. Proposed. Not built: a session starts in the match phase today.
+    fn start_match(&mut self) -> Result<(), Refusal>;
+
+    /// 4.3. With no cell named, the lowest-numbered cell with room. Built without cells, and
+    /// today the leader's device admits every candidate itself.
+    fn admit_join(&mut self, candidate: Uid, cell: Option<CellId>) -> Result<MemberIndex, Refusal>;
+
+    /// 4.3. Not built.
+    fn refuse_join(&mut self, candidate: Uid, reason: Reason) -> Result<(), Refusal>;
+
+    /// 4.4. Not built.
+    fn extend_session(&mut self, new_end_time: UtcMicros) -> Result<(), Refusal>;
+
+    /// 4.5. Built, on a schedule; not yet on a call, and the reason is not carried.
+    fn close_session(&mut self, reason: Reason) -> Result<(), Refusal>;
+
+    /// 4.6. Open (D-06). Not built.
+    fn transfer_leadership(&mut self, member: MemberIndex) -> Result<(), Refusal>;
+
+    /// 4.7. Open (D-07). Not built.
+    fn remove_member(&mut self, member: MemberIndex, reason: Reason) -> Result<(), Refusal>;
+
+    /// 4.8. Proposed (D-19). Not built.
+    fn create_cell(&mut self) -> Result<CellId, Refusal>;
+
+    /// 4.9. The member then changes cell on hearing. Proposed (D-20). Not built.
+    fn assign_cell(&mut self, member: MemberIndex, cell: CellId) -> Result<(), Refusal>;
+
+    /// 4.10. Proposed (D-20). Not built.
+    fn refuse_cell_change(&mut self, member: MemberIndex, reason: Reason) -> Result<(), Refusal>;
+
+    // Member controls (HICD section 5).
+
+    /// 5.1. Built, on a schedule.
+    fn request_join(&mut self, session: SessionId) -> Result<(), Refusal>;
+
+    /// 5.2. Needs `MarkersReady`. Built; the label is not carried yet.
+    fn place_marker(&mut self, position: Position, label: &str) -> Result<MarkerId, Refusal>;
+
+    /// 5.3. Needs `MarkersReady`. Built.
+    fn delete_marker(&mut self, marker: MarkerId) -> Result<(), Refusal>;
+
+    /// 5.4. Open (D-08). Not built.
+    fn edit_marker(
+        &mut self,
+        marker: MarkerId,
+        position: Option<Position>,
+        label: Option<&str>,
+    ) -> Result<(), Refusal>;
+
+    /// 5.5. Built, on a schedule.
+    fn leave_session(&mut self) -> Result<(), Refusal>;
+
+    /// 5.7. Proposed (D-20). Not built.
+    fn request_cell_change(&mut self, cell: CellId) -> Result<(), Refusal>;
+}
+
+/// A pose in the mission frame: position in meters, then the quaternion in w x y z order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pose(pub [f64; 7]);
+
+/// An urgent input the caller sent: its owner and the owner's event sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InputId {
+    pub owner: MemberIndex,
+    pub sequence: i64,
+}
+
+/// What a renderer exchanges every frame. The HICD does not cover this surface (its section
+/// 5.6 only lists the trigger pull), so everything here is a proposal with no document behind
+/// it yet. `ar_device` generates this traffic itself today.
+pub trait RealTime {
+    /// The caller's newest pose and velocity. The core samples it at the state rate (15 Hz in
+    /// the cell, 3 Hz to the session); calling faster costs nothing on the air.
+    fn set_avatar(&mut self, pose: Pose, velocity: [f64; 3]);
+
+    /// One urgent input: three copies on consecutive send opportunities, owed to every
+    /// member inside 100 ms. The core does not read `payload`. `onset` is when the person
+    /// acted. Refused with `LedgerFull` when the urgent reserve has no room, and `NotReady`
+    /// before `JoinReady`.
+    fn send_input(&mut self, onset: UtcMicros, payload: &[u8]) -> Result<InputId, Refusal>;
+}
+
+/// What the core delivers to a renderer besides indications. Proposed, as `RealTime` is.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Delivery {
+    /// A member's newest avatar state.
+    Avatar {
+        member: MemberIndex,
+        sample: UtcMicros,
+        pose: Pose,
+        velocity: [f64; 3],
+    },
+    /// A member's urgent input, delivered once however many copies arrived.
+    Input {
+        id: InputId,
+        onset: UtcMicros,
+        payload: Vec<u8>,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_refusal_codes_are_the_hicds_fourteen() {
+        let codes: Vec<&str> = Refusal::ALL.iter().map(|r| r.code()).collect();
+        assert_eq!(
+            codes,
+            [
+                "NOT_LEADER",
+                "NOT_MEMBER",
+                "SESSION_CLOSED",
+                "ROSTER_FULL",
+                "CAPABILITY",
+                "LEADER_ABSENT",
+                "NOT_READY",
+                "MARKER_CAP",
+                "UNKNOWN_MARKER",
+                "LEDGER_FULL",
+                "TOO_LATE",
+                "CELL_LIMIT",
+                "CELL_FULL",
+                "UNKNOWN_CELL",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_indications_are_the_hicds_fifteen() {
+        let cell = CellId(0);
+        let member = MemberIndex(1);
+        let all = [
+            Indication::JoinRequest { candidate: Uid(1) },
+            Indication::Admission(Admission::Admitted {
+                index: member,
+                cell,
+            }),
+            Indication::JoinReady,
+            Indication::MarkersReady,
+            Indication::RosterChanged {
+                epoch: 1,
+                roster: Vec::new(),
+            },
+            Indication::MemberFreshness {
+                index: member,
+                state: Freshness::Stale,
+            },
+            Indication::MarkerChanged {
+                marker: ItemId {
+                    owner: 1,
+                    sequence: 1,
+                },
+                change: MarkerChange::Created,
+            },
+            Indication::ExpiryWarning { minutes_left: 5 },
+            Indication::SessionCountdown { seconds_left: 60 },
+            Indication::LeadershipChanged { leader: Uid(1) },
+            Indication::SessionDissolved(Dissolved::Closed),
+            Indication::CellsChanged { cells: Vec::new() },
+            Indication::CellChangeRequest { member, cell },
+            Indication::CellAssignment {
+                cell,
+                result: CellAssignment::Assigned,
+            },
+            Indication::CellChanged { cell },
+        ];
+        let mut names: Vec<&str> = all.iter().map(|i| i.name()).collect();
+        assert_eq!(names.len(), 15);
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 15, "each indication has its own HICD name");
+        assert!(names.iter().all(|name| name.starts_with("on_")));
+    }
+}

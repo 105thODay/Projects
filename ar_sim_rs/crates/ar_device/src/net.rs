@@ -11,7 +11,7 @@
 //!
 //!   fixed     `id=<i> n=<n>`: every device holds its index from the start; no L5 messages.
 //!             The preflight and the qualification multicast check use it.
-//!   session   `role=leader|member uid=<8 hex> session=<8 hex>`: L5 per `session.rs`. Members
+//!   session   `role=leader|member uid=<8 hex> session=<8 hex>`: L5 per `ar_net::session`. Members
 //!             join (at `join_at_s`), are admitted, catch up and then send; one may leave and
 //!             rejoin (`leave_at_s`, `rejoin_at_s`); the leader closes at `close_at_s`.
 //!
@@ -22,7 +22,7 @@
 //!                 E,t_ns,seq,encode_ns                               an event's input onset
 //!                 D,t_ns,class,kind,seq                              a frame the ledger deferred or dropped
 //!                 F,t_ns,error                                       a send that failed
-//!                 L,t_ns,what,a,b,c                                  an L5 occurrence (session.rs)
+//!                 L,t_ns,what,a,b,c                                  an L5 occurrence (ar_net::session)
 //!   rx_<id>.csv   R,t_ns,sender,owner,kind,seq,bytes,decode_ns,ok,hash,disposition
 //!                 B,t_ns,bytes                                       dropped by an emulated blackout
 //!
@@ -44,9 +44,9 @@ use cot_codec::{CotCodec, CotMessage, MessageKind, Operation, WireForm, ENTITY_S
 use cot_draft::{Draft, ItemId};
 use socket2::{Domain, Protocol, Socket, Type};
 
-use crate::ledger::{Class, Ledger};
-use crate::session::{Outgoing, Session, SessionConfig, MARKER_LOCAL_BASE};
 use crate::Args;
+use ar_net::ledger::{Class, Ledger};
+use ar_net::session::{Outgoing, Session, SessionConfig, MARKER_LOCAL_BASE};
 
 const MAX_REPAIR_LIST: usize = 32;
 const RESEND_HOLDOFF_NS: u64 = 100_000_000;

@@ -1,0 +1,11 @@
+[package]
+name = "ar_net"
+description = "The networking library for the Networked AR Renderer: the HICD's calls and indications over the Network Layer ICD's ledger and session layer"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cot_draft = { path = "../cot_draft" }
+serde_json = "1"

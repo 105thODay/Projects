@@ -11,6 +11,7 @@ name = "ar_device"
 path = "src/main.rs"
 
 [dependencies]
+ar_net = { path = "../ar_net" }
 cot_codec = { path = "../cot_codec" }
 cot_draft = { path = "../cot_draft" }
 serde_json = "1"

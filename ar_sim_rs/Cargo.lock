@@ -27,12 +27,21 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 name = "ar_device"
 version = "0.1.0"
 dependencies = [
+ "ar_net",
  "cot_codec",
  "cot_draft",
  "cpu-time",
  "flate2",
  "serde_json",
  "socket2",
+]
+
+[[package]]
+name = "ar_net"
+version = "0.1.0"
+dependencies = [
+ "cot_draft",
+ "serde_json",
 ]
 
 [[package]]

@@ -85,7 +85,7 @@ jobs:
       - name: Unit tests and a host build
         working-directory: ar_sim_rs
         run: |
-          cargo test --release --locked -p ar_device
+          cargo test --release --locked -p ar_net -p ar_device
           cargo build --release --locked -p ar_device
       - name: harness.py against ten emulated phones
         run: sh ar_sim_rs/android/tools/selftest.sh ar_sim_rs/target/release/ar_device ar_sim_rs/corpus_ref/glibc_corpus.zip

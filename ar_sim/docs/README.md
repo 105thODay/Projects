@@ -11,6 +11,6 @@ Both carry the rulings through 31 December 2026: 64 players in eight cells of 8,
 kept at 50, and split readiness. The measured figures they cite come from `../HANDOFF_ar_sim.md`,
 Rev 9.
 
-The exports were taken from the working documents on the date shown. An edit made to a file here
-does not flow back to the working document, and a later export replaces the file; record which
-copy holds the newer text when the two diverge.
+The working documents are the master. Every change is made there first, and these files are
+re-exported and committed after each change, with the table above updated. Do not edit the Word
+files here: the next export replaces them.

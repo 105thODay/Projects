@@ -458,8 +458,10 @@ fn open_socket(config: &Config) -> Result<UdpSocket, String> {
         .set_recv_buffer_size(1 << 20)
         .map_err(|e| fail("SO_RCVBUF", e))?;
     // Deliver only the groups this socket joined. Linux otherwise hands a socket bound to the
-    // port every group any socket on the host has joined, which would defeat the cells.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // port every group any socket on the host has joined, which would defeat the cells when
+    // several devices share one host. socket2 does not offer the option on Android; a phone
+    // runs one device, so no other socket there joins another cell's group.
+    #[cfg(target_os = "linux")]
     socket
         .set_multicast_all_v4(false)
         .map_err(|e| fail("IP_MULTICAST_ALL", e))?;

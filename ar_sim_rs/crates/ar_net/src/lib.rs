@@ -7,7 +7,8 @@
 //!   api       the HICD's calls, indications and refusal codes, as Rust types. An interface
 //!             for review: nothing implements `Calls` yet.
 //!   session   L5: leader, admission, the retained set, catch-up and readiness (Network Layer
-//!             ICD 8.6, 8.7, 9). Moved unchanged from `ar_device`, which still drives it.
+//!             ICD 8.6, 8.7, 9). It answers the join, leave, close, place and delete calls with the
+//!             HICD's refusal codes; `ar_device` issues them.
 //!   ledger    the NET-002 rolling ledger and its admission rules (Network Layer ICD 7).
 //!             Moved unchanged from `ar_device`.
 

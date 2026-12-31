@@ -1,7 +1,7 @@
 //! The application interface: the HICD's calls, indications and refusal codes as Rust types.
 //!
-//! This module is an interface for review. Nothing implements `Calls` yet; `session` holds
-//! the logic for part of it and `ar_device` still drives that logic by schedule.
+//! This module is an interface for review. Nothing implements `Calls` yet. `session` answers
+//! five of the calls directly (join, leave, close, place, delete), and `ar_device` issues them.
 //!
 //! The rules it follows (HICD section 2):
 //!
@@ -287,7 +287,7 @@ pub trait Calls {
     /// 4.4. Not built.
     fn extend_session(&mut self, new_end_time: UtcMicros) -> Result<(), Refusal>;
 
-    /// 4.5. Built, on a schedule; not yet on a call, and the reason is not carried.
+    /// 4.5. Built as `Session::close_session`; the reason is not carried.
     fn close_session(&mut self, reason: Reason) -> Result<(), Refusal>;
 
     /// 4.6. Open (D-06). Not built.
@@ -307,13 +307,13 @@ pub trait Calls {
 
     // Member controls (HICD section 5).
 
-    /// 5.1. Built, on a schedule.
+    /// 5.1. Built as `Session::request_join`.
     fn request_join(&mut self, session: SessionId) -> Result<(), Refusal>;
 
-    /// 5.2. Needs `MarkersReady`. Built; the label is not carried yet.
+    /// 5.2. Needs `MarkersReady`. Built as `Session::may_place`; the label is not carried yet.
     fn place_marker(&mut self, position: Position, label: &str) -> Result<MarkerId, Refusal>;
 
-    /// 5.3. Needs `MarkersReady`. Built.
+    /// 5.3. Needs `MarkersReady`. Built as `Session::delete_marker`.
     fn delete_marker(&mut self, marker: MarkerId) -> Result<(), Refusal>;
 
     /// 5.4. Open (D-08). Not built.
@@ -324,7 +324,7 @@ pub trait Calls {
         label: Option<&str>,
     ) -> Result<(), Refusal>;
 
-    /// 5.5. Built, on a schedule.
+    /// 5.5. Built as `Session::leave_session`.
     fn leave_session(&mut self) -> Result<(), Refusal>;
 
     /// 5.7. Proposed (D-20). Not built.

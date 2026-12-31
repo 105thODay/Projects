@@ -846,6 +846,12 @@ pub fn run(args: &Args) -> Result<(), String> {
         .map(|d| d.as_micros() as i64)
         .unwrap_or(0);
 
+    // The schedule of HICD calls this device issues: the harness plays the person.
+    let (mut join_at, mut leave_at, mut rejoin_at, mut close_at) = match &config.mode {
+        Mode::Session(s) if s.leader => (None, None, None, s.close_at_ns),
+        Mode::Session(s) => (Some(s.join_at_ns), s.leave_at_ns, s.rejoin_at_ns, None),
+        Mode::Fixed { .. } => (None, None, None, None),
+    };
     let mut session = match &config.mode {
         Mode::Fixed { .. } => None,
         Mode::Session(s) => Some(Session::new(
@@ -857,10 +863,6 @@ pub fn run(args: &Args) -> Result<(), String> {
                 marker_cap: s.marker_cap,
                 catchup_bps: config.catchup_bps,
                 catchup_window_ns: s.catchup_window_ns,
-                join_at_ns: s.join_at_ns,
-                leave_at_ns: s.leave_at_ns,
-                rejoin_at_ns: s.rejoin_at_ns,
-                close_at_ns: s.close_at_ns,
                 end_us: utc_base_us + (config.duration_ns / 1000) as i64,
             },
             utc_base_us,
@@ -1045,6 +1047,25 @@ pub fn run(args: &Args) -> Result<(), String> {
         let ready = match session.as_mut() {
             None => true,
             Some(s) => {
+                if close_at.is_some_and(|at| now >= at) {
+                    close_at = None;
+                    s.close_session(now, &mut l5_out)
+                        .map_err(|refusal| format!("close_session refused: {refusal}"))?;
+                }
+                if join_at.is_some_and(|at| now >= at) {
+                    join_at = None;
+                    s.request_join(now)
+                        .map_err(|refusal| format!("request_join refused: {refusal}"))?;
+                }
+                // A leave waits until this device is a member, as a person would.
+                if leave_at.is_some_and(|at| now >= at) && s.leave_session().is_ok() {
+                    leave_at = None;
+                }
+                if rejoin_at.is_some_and(|at| now >= at) && s.leaving_now() {
+                    rejoin_at = None;
+                    s.request_join(now)
+                        .map_err(|refusal| format!("request_join refused: {refusal}"))?;
+                }
                 s.tick(now, &mut l5_out);
                 let leaving = s.leaving_now();
                 if leaving && !was_leaving {
@@ -1188,7 +1209,7 @@ pub fn run(args: &Args) -> Result<(), String> {
                 while next_marker_ns <= now {
                     let onset = next_marker_ns;
                     next_marker_ns += rng.exponential_ns(config.marker_hz);
-                    if !s.can_place() {
+                    if s.may_place().is_err() {
                         s.refused_marker();
                         writeln!(
                             sender.log,
@@ -1239,7 +1260,7 @@ pub fn run(args: &Args) -> Result<(), String> {
                         continue;
                     }
                     let target = live[(choice_rng.next() % live.len() as u64) as usize];
-                    if let Some(frame) = s.delete(target, now) {
+                    if let Ok(frame) = s.delete_marker(target, now) {
                         writeln!(
                             sender.log,
                             "L,{now},delete_sent,{},{},{}",

@@ -26,6 +26,7 @@ use cot_draft::{
     AR_EXTENSION_ID,
 };
 
+use crate::api::Refusal;
 use crate::ledger::Class;
 
 /// Marker entities use local numbers from here up, inside the codec's entity stride.
@@ -39,7 +40,7 @@ const LEADER_ABSENT_NS: u64 = 10_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
-    /// Before this member's join time.
+    /// Has not asked to join.
     Waiting,
     /// Asking to join; holds no index.
     Candidate,
@@ -74,10 +75,6 @@ pub struct SessionConfig {
     pub marker_cap: usize,
     pub catchup_bps: f64,
     pub catchup_window_ns: u64,
-    pub join_at_ns: u64,
-    pub leave_at_ns: Option<u64>,
-    pub rejoin_at_ns: Option<u64>,
-    pub close_at_ns: Option<u64>,
     pub end_us: i64,
 }
 
@@ -185,7 +182,7 @@ impl Session {
             barrier: None,
             catchup_complete_ns: None,
             heard_at_epoch: BTreeSet::new(),
-            next_join_ns: config.join_at_ns,
+            next_join_ns: 0,
             first_join_ns: None,
             next_catchup_request_ns: 0,
             delete_sequence: 0,
@@ -656,20 +653,65 @@ impl Session {
             .collect()
     }
 
+    // ------------------------------------------------------------------------- calls (HICD)
+
+    /// HICD 5.1 `request_join`. Starts asking the leader for admission, once a second until
+    /// answered. A device that left asks again and is readmitted at its old index. A device
+    /// already asking, or already a member, is left as it is.
+    pub fn request_join(&mut self, t_ns: u64) -> Result<(), Refusal> {
+        match self.state {
+            State::Closed => Err(Refusal::SessionClosed),
+            State::Waiting | State::Left => {
+                if self.state == State::Left {
+                    self.note("rejoining", 0, 0, 0);
+                }
+                self.state = State::Candidate;
+                self.next_join_ns = t_ns;
+                self.first_join_ns = None;
+                Ok(())
+            }
+            State::Candidate | State::Admitted | State::Ready => Ok(()),
+        }
+    }
+
+    /// HICD 5.5 `leave_session`. The caller then sends its own track with stale before start;
+    /// the leader marks it departed when that arrives. The leader may not leave (HICD D-06:
+    /// it must transfer or close first). The HICD lists no code for that case, so it is
+    /// refused as `NotMember` until one is ruled.
+    pub fn leave_session(&mut self) -> Result<(), Refusal> {
+        if self.config.leader || !matches!(self.state, State::Ready | State::Admitted) {
+            return Err(Refusal::NotMember);
+        }
+        self.state = State::Left;
+        self.note(
+            "left",
+            i64::from(self.my_index.unwrap_or(-1)),
+            i64::from(self.epoch),
+            0,
+        );
+        Ok(())
+    }
+
+    /// HICD 4.5 `close_session`. Pushes the final record revision, phase closed, to `out`.
+    pub fn close_session(&mut self, t_ns: u64, out: &mut Vec<Outgoing>) -> Result<(), Refusal> {
+        if !self.config.leader {
+            return Err(Refusal::NotLeader);
+        }
+        if self.close_sent {
+            return Err(Refusal::SessionClosed);
+        }
+        self.close_sent = true;
+        self.phase = Phase::Closed;
+        self.revision += 1;
+        out.push(self.record_out(t_ns));
+        self.note("close_sent", self.revision as i64, 0, 0);
+        self.state = State::Closed;
+        Ok(())
+    }
+
     /// Advances the session; returns the frames it wants sent now.
     pub fn tick(&mut self, t_ns: u64, out: &mut Vec<Outgoing>) {
-        // Leader: close at the end.
         if self.config.leader {
-            if let Some(close_at) = self.config.close_at_ns {
-                if t_ns >= close_at && !self.close_sent {
-                    self.close_sent = true;
-                    self.phase = Phase::Closed;
-                    self.revision += 1;
-                    out.push(self.record_out(t_ns));
-                    self.note("close_sent", self.revision as i64, 0, 0);
-                    self.state = State::Closed;
-                }
-            }
             if self.revision == 1
                 && self.epoch == 1
                 && !self.close_sent
@@ -684,34 +726,7 @@ impl Session {
             }
             return;
         }
-        // Member: leave and rejoin on schedule.
-        if let Some(leave_at) = self.config.leave_at_ns {
-            if t_ns >= leave_at && matches!(self.state, State::Ready | State::Admitted) {
-                self.state = State::Left;
-                self.note(
-                    "left",
-                    i64::from(self.my_index.unwrap_or(-1)),
-                    i64::from(self.epoch),
-                    0,
-                );
-                self.config.leave_at_ns = None;
-                return;
-            }
-        }
-        if let Some(rejoin_at) = self.config.rejoin_at_ns {
-            if t_ns >= rejoin_at && self.state == State::Left {
-                self.state = State::Candidate;
-                self.next_join_ns = t_ns;
-                self.first_join_ns = None;
-                self.config.rejoin_at_ns = None;
-                self.note("rejoining", 0, 0, 0);
-            }
-        }
         match self.state {
-            State::Waiting if t_ns >= self.config.join_at_ns => {
-                self.state = State::Candidate;
-                self.next_join_ns = t_ns;
-            }
             State::Candidate if t_ns >= self.next_join_ns => {
                 let request = Draft::Join(JoinRequest {
                     session: self.config.session,
@@ -805,8 +820,19 @@ impl Session {
 
     // ------------------------------------------------------------------------- markers (L7)
 
-    pub fn can_place(&self) -> bool {
-        self.ready() && self.retained_count() < self.config.marker_cap
+    /// HICD 5.2 `place_marker`, the check before the caller builds the marker: a member, past
+    /// readiness, with room under the cap.
+    pub fn may_place(&self) -> Result<(), Refusal> {
+        if self.index().is_none() {
+            return Err(Refusal::NotMember);
+        }
+        if !self.ready() {
+            return Err(Refusal::NotReady);
+        }
+        if self.retained_count() >= self.config.marker_cap {
+            return Err(Refusal::MarkerCap);
+        }
+        Ok(())
     }
 
     pub fn placed(&mut self, item: ItemId, wire: &[u8]) {
@@ -818,15 +844,22 @@ impl Session {
         self.counters.markers_refused += 1;
     }
 
-    /// Builds this member's delete of `target`, applies it locally, and returns it to send.
-    pub fn delete(&mut self, target: ItemId, t_ns: u64) -> Option<Outgoing> {
-        if !self.ready() || !self.markers.contains_key(&target) {
-            return None;
+    /// HICD 5.3 `delete_marker`. Builds this member's delete of `target`, applies it locally,
+    /// and returns it to send.
+    pub fn delete_marker(&mut self, target: ItemId, t_ns: u64) -> Result<Outgoing, Refusal> {
+        let Some(deleter) = self.index() else {
+            return Err(Refusal::NotMember);
+        };
+        if !self.ready() {
+            return Err(Refusal::NotReady);
+        }
+        if !self.markers.contains_key(&target) {
+            return Err(Refusal::UnknownMarker);
         }
         self.delete_sequence += 1;
         let delete = MarkerDelete {
             session: self.config.session,
-            deleter: self.my_index?,
+            deleter,
             sequence: self.delete_sequence,
             target,
             time_us: self.utc(t_ns),
@@ -834,7 +867,7 @@ impl Session {
         let wire = cot_draft::encode(&Draft::Delete(delete.clone()));
         self.apply_delete(&delete, &wire);
         self.counters.deletes_sent += 1;
-        Some(Outgoing {
+        Ok(Outgoing {
             wire: arc(wire),
             class: Class::Urgent,
             kind: 14,
@@ -861,10 +894,6 @@ mod tests {
             marker_cap: 50,
             catchup_bps: 24_000.0,
             catchup_window_ns: 10_000_000_000,
-            join_at_ns: 0,
-            leave_at_ns: None,
-            rejoin_at_ns: None,
-            close_at_ns: None,
             end_us: 0,
         }
     }
@@ -899,6 +928,9 @@ mod tests {
             Session::new(config("00000002", false), 0),
             Session::new(config("00000003", false), 0),
         ];
+        for session in sessions.iter_mut() {
+            session.request_join(0).unwrap();
+        }
         let ms = 1_000_000;
         for step in 0..3000u64 {
             let t = step * ms;
@@ -939,6 +971,66 @@ mod tests {
         }
         assert_eq!(sessions[1].index(), Some(1));
         assert_eq!(sessions[2].index(), Some(2));
+    }
+
+    #[test]
+    fn calls_are_refused_with_the_hicds_codes() {
+        let item = ItemId {
+            owner: 0,
+            sequence: 1,
+        };
+        let mut out = Vec::new();
+
+        // A device that has not joined is no member, and only the leader closes.
+        let mut outsider = Session::new(config("00000002", false), 0);
+        assert_eq!(outsider.leave_session(), Err(Refusal::NotMember));
+        assert_eq!(outsider.may_place(), Err(Refusal::NotMember));
+        assert_eq!(
+            outsider.delete_marker(item, 0).err(),
+            Some(Refusal::NotMember)
+        );
+        assert_eq!(outsider.close_session(0, &mut out), Err(Refusal::NotLeader));
+        assert!(out.is_empty());
+        assert_eq!(outsider.state, State::Waiting);
+        assert_eq!(outsider.request_join(0), Ok(()));
+        assert_eq!(outsider.state, State::Candidate);
+
+        // The leader is ready at once, may not leave, and closes once.
+        let mut leader = Session::new(config("00000001", true), 0);
+        assert_eq!(leader.may_place(), Ok(()));
+        assert_eq!(
+            leader.delete_marker(item, 0).err(),
+            Some(Refusal::UnknownMarker)
+        );
+        leader.on_marker(item, b"create");
+        assert!(leader.delete_marker(item, 0).is_ok());
+        assert_eq!(leader.leave_session(), Err(Refusal::NotMember));
+        assert_eq!(leader.close_session(0, &mut out), Ok(()));
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            leader.close_session(0, &mut out),
+            Err(Refusal::SessionClosed)
+        );
+        assert_eq!(leader.request_join(0), Err(Refusal::SessionClosed));
+        assert_eq!(leader.may_place().err(), Some(Refusal::NotMember));
+    }
+
+    #[test]
+    fn the_cap_refuses_a_marker_and_never_evicts() {
+        let mut leader = Session::new(config("00000001", true), 0);
+        for sequence in 1..=50 {
+            assert_eq!(leader.may_place(), Ok(()));
+            leader.placed(ItemId { owner: 0, sequence }, b"create");
+        }
+        assert_eq!(leader.may_place(), Err(Refusal::MarkerCap));
+        // A delete leaves a tombstone in the slot, so it frees no room.
+        let first = ItemId {
+            owner: 0,
+            sequence: 1,
+        };
+        assert!(leader.delete_marker(first, 0).is_ok());
+        assert_eq!(leader.retained_count(), 50);
+        assert_eq!(leader.may_place(), Err(Refusal::MarkerCap));
     }
 
     #[test]

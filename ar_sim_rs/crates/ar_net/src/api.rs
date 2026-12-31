@@ -1,7 +1,8 @@
 //! The application interface: the HICD's calls, indications and refusal codes as Rust types.
 //!
 //! This module is an interface for review. Nothing implements `Calls` yet. `session` answers
-//! five of the calls directly (join, leave, close, place, delete), and `ar_device` issues them.
+//! six of the calls directly (join, admit, leave, close, place, delete) and raises eight of
+//! the indications; `ar_device` issues the calls and drains the indications.
 //!
 //! The rules it follows (HICD section 2):
 //!
@@ -192,14 +193,15 @@ pub struct RosterEntry {
 /// device that must act or know.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Indication {
-    /// Leader: a candidate asks to join. Proposed.
+    /// Leader: a candidate asks to join. Proposed. Built.
     JoinRequest { candidate: Uid },
-    /// Candidate: the leader's answer. Decided (R14). Built, admission only.
+    /// Candidate: the leader's answer. Decided (R14). Built, admission only: a refusal has
+    /// no wire form yet.
     Admission(Admission),
     /// New member: inputs and every control but the marker controls unlock. Decided (D-05).
-    /// Built as one step with `MarkersReady`; the split is not built.
+    /// Built.
     JoinReady,
-    /// New member: the marker controls unlock. Decided (D-05). Not built as its own step.
+    /// New member: the marker controls unlock. Decided (D-05). Built.
     MarkersReady,
     /// All members: a record revision changed the roster. Decided (R14). Built.
     RosterChanged {
@@ -212,6 +214,7 @@ pub enum Indication {
         state: Freshness,
     },
     /// All members: a marker was created, edited or deleted. Decided (R18). Built, less edit.
+    /// Raised on the device that placed or deleted it too.
     MarkerChanged {
         marker: MarkerId,
         change: MarkerChange,
@@ -277,8 +280,8 @@ pub trait Calls {
     /// 4.2. Proposed. Not built: a session starts in the match phase today.
     fn start_match(&mut self) -> Result<(), Refusal>;
 
-    /// 4.3. With no cell named, the lowest-numbered cell with room. Built without cells, and
-    /// today the leader's device admits every candidate itself.
+    /// 4.3. With no cell named, the lowest-numbered cell with room. Built as
+    /// `Session::admit_join`, without cells: the only cell is 0.
     fn admit_join(&mut self, candidate: Uid, cell: Option<CellId>) -> Result<MemberIndex, Refusal>;
 
     /// 4.3. Not built.

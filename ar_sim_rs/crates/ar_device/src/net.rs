@@ -45,6 +45,7 @@ use cot_draft::{Draft, ItemId};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::Args;
+use ar_net::api::{Indication, Refusal};
 use ar_net::ledger::{Class, Ledger};
 use ar_net::session::{Outgoing, Session, SessionConfig, MARKER_LOCAL_BASE};
 
@@ -852,6 +853,7 @@ pub fn run(args: &Args) -> Result<(), String> {
         Mode::Session(s) => (Some(s.join_at_ns), s.leave_at_ns, s.rejoin_at_ns, None),
         Mode::Fixed { .. } => (None, None, None, None),
     };
+    let mut indications: std::collections::BTreeMap<&'static str, u64> = Default::default();
     let mut session = match &config.mode {
         Mode::Fixed { .. } => None,
         Mode::Session(s) => Some(Session::new(
@@ -1066,6 +1068,16 @@ pub fn run(args: &Args) -> Result<(), String> {
                     s.request_join(now)
                         .map_err(|refusal| format!("request_join refused: {refusal}"))?;
                 }
+                // The harness plays the leader too: it admits every candidate that asks.
+                for indication in s.take_indications() {
+                    *indications.entry(indication.name()).or_default() += 1;
+                    if let Indication::JoinRequest { candidate } = indication {
+                        if let Err(refusal) = s.admit_join(candidate, None, now, &mut l5_out) {
+                            writeln!(sender.log, "L,{now},admit_refused,{},0,0", refusal as i32)
+                                .map_err(io)?;
+                        }
+                    }
+                }
                 s.tick(now, &mut l5_out);
                 let leaving = s.leaving_now();
                 if leaving && !was_leaving {
@@ -1209,7 +1221,12 @@ pub fn run(args: &Args) -> Result<(), String> {
                 while next_marker_ns <= now {
                     let onset = next_marker_ns;
                     next_marker_ns += rng.exponential_ns(config.marker_hz);
-                    if s.may_place().is_err() {
+                    // A locked control cannot be pressed; only the cap is a refusal a person sees.
+                    let may_place = s.may_place();
+                    if may_place == Err(Refusal::NotReady) {
+                        continue;
+                    }
+                    if may_place.is_err() {
                         s.refused_marker();
                         writeln!(
                             sender.log,
@@ -1498,6 +1515,7 @@ pub fn run(args: &Args) -> Result<(), String> {
             "heard_before_admission": report.before_admission,
             "from_non_members": report.not_member,
             "session": session.as_ref().map(|s| s.summary()),
+            "indications": indications,
             "cpu_pct_of_one_core": cpu_ns().map(|ns| ns as f64 / config.duration_ns as f64 * 100.0),
         })
     );

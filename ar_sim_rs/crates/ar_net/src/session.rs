@@ -4,20 +4,26 @@
 //! index, marks a member departed when it drops its own track, relays the retained set to every
 //! newcomer (tombstones first, then markers, then a snapshot barrier) on the catch-up lane, and
 //! closes the session. Every member keeps the retained set: live markers and tombstones, at most
-//! `marker_cap` items together; a tombstone outranks any create for its marker. A newcomer stays
-//! silent until it holds every item the barrier lists and has heard a summary at its admission
-//! epoch from every present member with a lower roster index.
+//! `marker_cap` items together; a tombstone outranks any create for its marker.
 //!
-//! That last rule refines the R17 proposal ("a summary from every member"), which deadlocks when
-//! two newcomers are admitted together: each would wait for the other's first summary. Ordering
-//! the wait by roster index cannot form a cycle, since index 0, the leader, is always ready. A
-//! newcomer that still waits a full catch-up window after its catch-up completes becomes ready
-//! anyway and says so, so one silent member cannot hold it forever.
+//! A newcomer unlocks in two steps (split readiness, Decided 31 December 2026). It is silent
+//! until it has heard a summary at its admission epoch from every present member with a lower
+//! roster index; then it is play-ready and sends. Its marker controls stay locked until it holds
+//! every item the barrier lists, because each device enforces the cap from its own copy of the
+//! retained set.
 //!
-//! The session talks to the rest of the device through plain calls: the main loop feeds it what
-//! the receiver heard, asks it each tick for the frames it wants sent, and reads its state to
-//! decide whether this device may send L7 traffic.
+//! The wait by index refines the R17 proposal ("a summary from every member"), which deadlocks
+//! when two newcomers are admitted together: each would wait for the other's first summary.
+//! Ordering the wait by roster index cannot form a cycle, since index 0, the leader, is always
+//! ready. A newcomer still waiting on summaries a full catch-up window after its admission
+//! becomes play-ready anyway and says so (Proposed), so one silent member cannot hold it
+//! forever. The marker lock has no time limit.
+//!
+//! The session talks to the rest of the device through plain calls: the caller issues the
+//! HICD's calls, feeds it what the receiver heard, asks it each tick for the frames it wants
+//! sent, and drains the indications it raises.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
@@ -26,7 +32,9 @@ use cot_draft::{
     AR_EXTENSION_ID,
 };
 
-use crate::api::Refusal;
+use crate::api::{
+    Admission, CellId, Dissolved, Indication, MarkerChange, MemberIndex, Refusal, RosterEntry, Uid,
+};
 use crate::ledger::Class;
 
 /// Marker entities use local numbers from here up, inside the codec's entity stride.
@@ -44,9 +52,9 @@ pub enum State {
     Waiting,
     /// Asking to join; holds no index.
     Candidate,
-    /// Holds an index; catching up and waiting on earlier members; sends nothing of its own.
+    /// Holds an index; waiting on earlier members' summaries; sends nothing of its own.
     Admitted,
-    /// Full member.
+    /// Play-ready: sends its own traffic. Its marker controls unlock with `markers_ready`.
     Ready,
     /// Left the session on purpose (it may rejoin).
     Left,
@@ -122,6 +130,7 @@ pub struct Session {
     pub state: State,
     pub counters: Counters,
     notes: Vec<Note>,
+    indications: Vec<Indication>,
     // the latest record applied
     leader_uid: Option<String>,
     revision: u64,
@@ -139,7 +148,11 @@ pub struct Session {
     record_resent: HashMap<String, u64>,
     item_resent: HashMap<ItemId, u64>,
     close_sent: bool,
+    /// Candidates whose join request awaits the leader's `admit_join`.
+    pending_joins: BTreeSet<String>,
     // newcomer
+    /// Holds every item the barrier listed: the marker controls are unlocked.
+    markers_ready: bool,
     admitted_at_ns: u64,
     admitted_epoch: u32,
     barrier: Option<Barrier>,
@@ -156,6 +169,13 @@ fn arc(wire: Vec<u8>) -> Arc<Vec<u8>> {
     Arc::new(wire)
 }
 
+/// A uid's eight hex digits as a number.
+fn parse_uid(text: &str) -> Option<u32> {
+    (text.len() == 8)
+        .then(|| u32::from_str_radix(text, 16).ok())
+        .flatten()
+}
+
 impl Session {
     pub fn new(config: SessionConfig, utc_base_us: i64) -> Session {
         let leader = config.leader;
@@ -163,6 +183,7 @@ impl Session {
             state: if leader { State::Ready } else { State::Waiting },
             counters: Counters::default(),
             notes: Vec::new(),
+            indications: Vec::new(),
             leader_uid: None,
             revision: 0,
             epoch: 0,
@@ -177,6 +198,8 @@ impl Session {
             record_resent: HashMap::new(),
             item_resent: HashMap::new(),
             close_sent: false,
+            pending_joins: BTreeSet::new(),
+            markers_ready: leader,
             admitted_at_ns: 0,
             admitted_epoch: 0,
             barrier: None,
@@ -207,6 +230,28 @@ impl Session {
         std::mem::take(&mut self.notes)
     }
 
+    /// The indications raised since the last call, oldest first (HICD section 6).
+    pub fn take_indications(&mut self) -> Vec<Indication> {
+        std::mem::take(&mut self.indications)
+    }
+
+    fn roster_changed(&mut self) {
+        let roster = self
+            .roster
+            .iter()
+            .enumerate()
+            .map(|(index, uid)| RosterEntry {
+                index: MemberIndex(index as u32),
+                uid: Uid(parse_uid(uid).unwrap_or(0)),
+                departed: self.departed.contains(&(index as u32)),
+            })
+            .collect();
+        self.indications.push(Indication::RosterChanged {
+            epoch: self.epoch,
+            roster,
+        });
+    }
+
     fn utc(&self, t_ns: u64) -> i64 {
         self.utc_base_us + (t_ns / 1000) as i64
     }
@@ -218,8 +263,14 @@ impl Session {
         }
     }
 
+    /// Play-ready: this device may send its own traffic (HICD `on_join_ready`).
     pub fn ready(&self) -> bool {
         self.state == State::Ready && self.phase != Phase::Closed
+    }
+
+    /// The marker controls are unlocked (HICD `on_markers_ready`).
+    pub fn markers_ready(&self) -> bool {
+        self.ready() && self.markers_ready
     }
 
     pub fn epoch(&self) -> u32 {
@@ -350,6 +401,8 @@ impl Session {
         self.roster.len() as u32 - self.departed.len() as u32
     }
 
+    /// A join request heard by the leader. A present member that asks again missed the record
+    /// and gets it resent; anyone else waits for the leader's `admit_join`.
     fn on_join(&mut self, request: JoinRequest, t_ns: u64, out: &mut Vec<Outgoing>) {
         if self.phase == Phase::Closed {
             return;
@@ -360,53 +413,96 @@ impl Session {
             return;
         }
         let known = self.roster.iter().position(|uid| *uid == request.candidate);
-        match known {
-            Some(index) if self.departed.contains(&(index as u32)) => {
-                if self.present_count() >= self.config.capacity {
-                    self.counters.refused_joins += 1;
-                    self.note("refused_join", 2, index as i64, 0);
-                    return;
-                }
+        if known.is_some_and(|index| !self.departed.contains(&(index as u32))) {
+            // Already present: it missed the record; resend it, at most twice a second. A
+            // device still asking was not admitted when its catch-up ran, so it set those
+            // frames aside: run the catch-up again.
+            let last = self
+                .record_resent
+                .get(&request.candidate)
+                .copied()
+                .unwrap_or(0);
+            if t_ns >= last + RECORD_RESEND_HOLDOFF_NS || last == 0 {
+                self.record_resent.insert(request.candidate.clone(), t_ns);
+                out.push(self.record_out(t_ns));
+                self.start_catchup(t_ns);
+            }
+            return;
+        }
+        let Some(candidate) = parse_uid(&request.candidate) else {
+            self.counters.refused_joins += 1;
+            self.note("refused_join", 4, 0, 0);
+            return;
+        };
+        if self.pending_joins.insert(request.candidate) {
+            self.indications.push(Indication::JoinRequest {
+                candidate: Uid(candidate),
+            });
+        }
+    }
+
+    /// HICD 4.3 `admit_join`. Admits a candidate whose request was heard, or readmits a
+    /// returning member at its old index, then starts its catch-up. Cells are not built, so
+    /// the only cell is 0. A candidate with no request on hand is refused as `Capability`:
+    /// its capability is unknown. A refusal clears the request; the candidate's next one,
+    /// a second later, raises `JoinRequest` again.
+    pub fn admit_join(
+        &mut self,
+        candidate: Uid,
+        cell: Option<CellId>,
+        t_ns: u64,
+        out: &mut Vec<Outgoing>,
+    ) -> Result<MemberIndex, Refusal> {
+        if !self.config.leader {
+            return Err(Refusal::NotLeader);
+        }
+        if self.phase == Phase::Closed {
+            return Err(Refusal::SessionClosed);
+        }
+        if cell.is_some_and(|cell| cell != CellId(0)) {
+            return Err(Refusal::UnknownCell);
+        }
+        let Some(uid) = self
+            .pending_joins
+            .iter()
+            .find(|uid| parse_uid(uid) == Some(candidate.0))
+            .cloned()
+        else {
+            return Err(Refusal::Capability);
+        };
+        self.pending_joins.remove(&uid);
+        let known = self.roster.iter().position(|member| *member == uid);
+        if self.present_count() >= self.config.capacity {
+            self.counters.refused_joins += 1;
+            match known {
+                Some(index) => self.note("refused_join", 2, index as i64, 0),
+                None => self.note("refused_join", 3, 0, 0),
+            }
+            return Err(Refusal::RosterFull);
+        }
+        let index = match known {
+            Some(index) => {
                 self.departed.remove(&(index as u32));
                 self.revision += 1;
                 self.epoch += 1;
                 self.counters.readmissions += 1;
                 self.note("readmitted", index as i64, i64::from(self.epoch), 0);
-                out.push(self.record_out(t_ns));
-                self.start_catchup(t_ns);
-            }
-            Some(_) => {
-                // Already present: it missed the record; resend it, at most twice a second.
-                let last = self
-                    .record_resent
-                    .get(&request.candidate)
-                    .copied()
-                    .unwrap_or(0);
-                if t_ns >= last + RECORD_RESEND_HOLDOFF_NS || last == 0 {
-                    self.record_resent.insert(request.candidate.clone(), t_ns);
-                    out.push(self.record_out(t_ns));
-                }
+                index
             }
             None => {
-                if self.present_count() >= self.config.capacity {
-                    self.counters.refused_joins += 1;
-                    self.note("refused_join", 3, 0, 0);
-                    return;
-                }
-                self.roster.push(request.candidate.clone());
+                self.roster.push(uid);
                 self.revision += 1;
                 self.epoch += 1;
                 self.counters.admissions += 1;
-                self.note(
-                    "admitted_member",
-                    self.roster.len() as i64 - 1,
-                    i64::from(self.epoch),
-                    0,
-                );
-                out.push(self.record_out(t_ns));
-                self.start_catchup(t_ns);
+                let index = self.roster.len() - 1;
+                self.note("admitted_member", index as i64, i64::from(self.epoch), 0);
+                index
             }
-        }
+        };
+        out.push(self.record_out(t_ns));
+        self.start_catchup(t_ns);
+        self.roster_changed();
+        Ok(MemberIndex(index as u32))
     }
 
     /// A member dropped its own track (HICD leave_session): mark it departed.
@@ -425,6 +521,7 @@ impl Session {
                 0,
             );
             out.push(self.record_out(t_ns));
+            self.roster_changed();
         }
     }
 
@@ -545,6 +642,7 @@ impl Session {
         if self.config.leader || record.revision <= self.revision {
             return;
         }
+        let epoch_before = self.epoch;
         self.revision = record.revision;
         self.epoch = record.epoch;
         self.phase = record.phase;
@@ -559,6 +657,8 @@ impl Session {
         if self.phase == Phase::Closed && !matches!(self.state, State::Closed) {
             self.state = State::Closed;
             self.note("closed", self.revision as i64, 0, 0);
+            self.indications
+                .push(Indication::SessionDissolved(Dissolved::Closed));
             return;
         }
         let mine = self.roster.iter().position(|uid| *uid == self.config.uid);
@@ -571,6 +671,7 @@ impl Session {
             self.admitted_epoch = self.epoch;
             self.barrier = None;
             self.catchup_complete_ns = None;
+            self.markers_ready = false;
             self.heard_at_epoch.clear();
             self.next_catchup_request_ns = t_ns + self.config.catchup_window_ns + 2_000_000_000;
             self.note(
@@ -579,6 +680,14 @@ impl Session {
                 i64::from(self.epoch),
                 self.first_join_ns.map(|t| (t_ns - t) as i64).unwrap_or(-1),
             );
+            self.indications
+                .push(Indication::Admission(Admission::Admitted {
+                    index: MemberIndex(index as u32),
+                    cell: CellId(0),
+                }));
+        }
+        if self.epoch != epoch_before && self.index().is_some() {
+            self.roster_changed();
         }
     }
 
@@ -588,16 +697,24 @@ impl Session {
             self.counters.creates_after_tombstone += 1;
             return;
         }
-        self.markers
-            .entry(item)
-            .or_insert_with(|| arc(wire.to_vec()));
+        if let Entry::Vacant(slot) = self.markers.entry(item) {
+            slot.insert(arc(wire.to_vec()));
+            self.indications.push(Indication::MarkerChanged {
+                marker: item,
+                change: MarkerChange::Created,
+            });
+        }
     }
 
     fn apply_delete(&mut self, delete: &MarkerDelete, wire: &[u8]) {
         self.markers.remove(&delete.target);
-        self.tombstones
-            .entry(delete.target)
-            .or_insert_with(|| arc(wire.to_vec()));
+        if let Entry::Vacant(slot) = self.tombstones.entry(delete.target) {
+            slot.insert(arc(wire.to_vec()));
+            self.indications.push(Indication::MarkerChanged {
+                marker: delete.target,
+                change: MarkerChange::Deleted,
+            });
+        }
     }
 
     /// A network summary from a member, with the roster epoch it holds.
@@ -621,7 +738,9 @@ impl Session {
                 }
             }
             Draft::Barrier(barrier) => {
-                if self.state == State::Admitted && self.barrier.is_none() {
+                let catching_up =
+                    matches!(self.state, State::Admitted | State::Ready) && !self.markers_ready;
+                if catching_up && self.barrier.is_none() {
                     self.note(
                         "barrier_heard",
                         barrier.markers.len() as i64,
@@ -706,6 +825,8 @@ impl Session {
         out.push(self.record_out(t_ns));
         self.note("close_sent", self.revision as i64, 0, 0);
         self.state = State::Closed;
+        self.indications
+            .push(Indication::SessionDissolved(Dissolved::Closed));
         Ok(())
     }
 
@@ -751,24 +872,36 @@ impl Session {
                 self.note("join_sent", 0, 0, 0);
                 self.next_join_ns = t_ns + JOIN_RETRY_NS;
             }
-            State::Admitted => self.admitted_tick(t_ns, out),
+            State::Admitted => {
+                if !self.markers_ready {
+                    self.catchup_tick(t_ns, out);
+                }
+                self.play_ready_tick(t_ns);
+            }
+            State::Ready if !self.markers_ready => self.catchup_tick(t_ns, out),
             _ => {}
         }
     }
 
-    fn admitted_tick(&mut self, t_ns: u64, out: &mut Vec<Outgoing>) {
-        let me = self.my_index.unwrap_or(0);
+    /// The newcomer's catch-up: ask for what the barrier lists and it lacks, and unlock the
+    /// marker controls once it holds it all.
+    fn catchup_tick(&mut self, t_ns: u64, out: &mut Vec<Outgoing>) {
         let missing = self.missing();
-        if self.barrier.is_some() && missing.is_empty() && self.catchup_complete_ns.is_none() {
+        if self.barrier.is_some() && missing.is_empty() {
             self.catchup_complete_ns = Some(t_ns);
+            self.markers_ready = true;
             self.note(
                 "catchup_complete",
                 (t_ns - self.admitted_at_ns) as i64,
                 self.markers.len() as i64,
                 self.tombstones.len() as i64,
             );
+            if self.state == State::Ready {
+                self.indications.push(Indication::MarkersReady);
+            }
+            return;
         }
-        if t_ns >= self.next_catchup_request_ns && self.catchup_complete_ns.is_none() {
+        if t_ns >= self.next_catchup_request_ns {
             // After the barrier, ask for what it lists and we lack; with no barrier in time, ask for everything.
             let wanted: Vec<ItemId> = missing.into_iter().take(MAX_REQUEST_ITEMS).collect();
             if self.barrier.is_none() || !wanted.is_empty() {
@@ -795,14 +928,17 @@ impl Session {
             }
             self.next_catchup_request_ns = t_ns + CATCHUP_REQUEST_RETRY_NS;
         }
-        let Some(complete) = self.catchup_complete_ns else {
-            return;
-        };
+    }
+
+    /// The newcomer becomes play-ready once every present member with a lower index has been
+    /// heard at its admission epoch, or a catch-up window after its admission.
+    fn play_ready_tick(&mut self, t_ns: u64) {
+        let me = self.my_index.unwrap_or(0);
         let earlier: Vec<i32> = (0..me)
             .filter(|i| !self.departed.contains(&(*i as u32)))
             .collect();
         let all_heard = earlier.iter().all(|i| self.heard_at_epoch.contains(i));
-        let timed_out = t_ns >= complete + self.config.catchup_window_ns;
+        let timed_out = t_ns >= self.admitted_at_ns + self.config.catchup_window_ns;
         if all_heard || timed_out {
             self.state = State::Ready;
             self.note(
@@ -815,18 +951,22 @@ impl Session {
                 earlier.len() as i64,
                 self.heard_at_epoch.len() as i64,
             );
+            self.indications.push(Indication::JoinReady);
+            if self.markers_ready {
+                self.indications.push(Indication::MarkersReady);
+            }
         }
     }
 
     // ------------------------------------------------------------------------- markers (L7)
 
-    /// HICD 5.2 `place_marker`, the check before the caller builds the marker: a member, past
-    /// readiness, with room under the cap.
+    /// HICD 5.2 `place_marker`, the check before the caller builds the marker: a member, with
+    /// its marker controls unlocked, and room under the cap.
     pub fn may_place(&self) -> Result<(), Refusal> {
         if self.index().is_none() {
             return Err(Refusal::NotMember);
         }
-        if !self.ready() {
+        if !self.markers_ready() {
             return Err(Refusal::NotReady);
         }
         if self.retained_count() >= self.config.marker_cap {
@@ -850,7 +990,7 @@ impl Session {
         let Some(deleter) = self.index() else {
             return Err(Refusal::NotMember);
         };
-        if !self.ready() {
+        if !self.markers_ready() {
             return Err(Refusal::NotReady);
         }
         if !self.markers.contains_key(&target) {
@@ -898,6 +1038,41 @@ mod tests {
         }
     }
 
+    /// The leader admits every candidate whose request it has heard, as the harness does.
+    fn admit_all(leader: &mut Session, t: u64, out: &mut Vec<Outgoing>) {
+        for indication in leader.take_indications() {
+            if let Indication::JoinRequest { candidate } = indication {
+                leader.admit_join(candidate, None, t, out).unwrap();
+            }
+        }
+    }
+
+    /// One newcomer joins a leader that holds `markers` markers. Returns both, the newcomer
+    /// admitted and still silent, and the indications it has raised so far.
+    fn leader_and_admitted_newcomer(markers: i64) -> (Session, Session, Vec<Indication>) {
+        let mut leader = Session::new(config("00000001", true), 0);
+        for sequence in 1..=markers {
+            leader.placed(ItemId { owner: 0, sequence }, b"create");
+        }
+        let mut member = Session::new(config("00000002", false), 0);
+        member.request_join(0).unwrap();
+        let mut request = Vec::new();
+        member.tick(0, &mut request);
+        let mut record = Vec::new();
+        for frame in &request {
+            let draft = cot_draft::decode(&frame.wire).unwrap();
+            leader.on_draft(draft, &frame.wire, 0, &mut record);
+        }
+        admit_all(&mut leader, 0, &mut record);
+        for frame in &record {
+            let draft = cot_draft::decode(&frame.wire).unwrap();
+            member.on_draft(draft, &frame.wire, 0, &mut Vec::new());
+        }
+        assert_eq!(member.state, State::Admitted);
+        let raised = member.take_indications();
+        (leader, member, raised)
+    }
+
     /// Delivers every frame to every other session, as a lossless multicast group would.
     fn deliver(
         sessions: &mut [Session],
@@ -938,6 +1113,7 @@ mod tests {
                 let mut out = Vec::new();
                 sessions[index].tick(t, &mut out);
                 if index == 0 {
+                    admit_all(&mut sessions[0], t, &mut out);
                     while let Some(frame) = sessions[0].lane_next(t) {
                         sessions[0].lane_sent(t, (frame.wire.len() as u64 + 56) * 8);
                         out.push(frame);
@@ -1013,6 +1189,185 @@ mod tests {
         );
         assert_eq!(leader.request_join(0), Err(Refusal::SessionClosed));
         assert_eq!(leader.may_place().err(), Some(Refusal::NotMember));
+    }
+
+    #[test]
+    fn a_newcomer_plays_before_its_catchup_ends_and_marks_after() {
+        let (mut leader, mut member, raised) = leader_and_admitted_newcomer(3);
+        assert_eq!(
+            raised.iter().map(Indication::name).collect::<Vec<_>>(),
+            ["on_admission", "on_roster_changed"]
+        );
+        let mut out = Vec::new();
+
+        // Silent until the one member with a lower index, the leader, is heard at this epoch.
+        member.tick(1, &mut out);
+        assert!(!member.ready());
+        member.on_summary(0, member.epoch());
+        member.tick(2, &mut out);
+
+        // Play-ready, with the marker controls still locked: the catch-up has not arrived.
+        assert!(member.ready());
+        assert!(!member.markers_ready());
+        assert_eq!(member.may_place(), Err(Refusal::NotReady));
+        assert_eq!(
+            member
+                .take_indications()
+                .iter()
+                .map(Indication::name)
+                .collect::<Vec<_>>(),
+            ["on_join_ready"]
+        );
+
+        // The catch-up: the three markers, then the barrier. The lane paces itself, so run it
+        // out over a few seconds.
+        for item in leader.live_markers() {
+            member.on_marker(item, b"create");
+        }
+        for t in (0..5_000_000_000u64).step_by(10_000_000) {
+            while let Some(frame) = leader.lane_next(t) {
+                leader.lane_sent(t, (frame.wire.len() as u64 + 56) * 8);
+                if let Ok(draft) = cot_draft::decode(&frame.wire) {
+                    member.on_draft(draft, &frame.wire, t, &mut Vec::new());
+                }
+            }
+        }
+        member.tick(5_000_000_000, &mut out);
+        assert!(member.markers_ready());
+        assert_eq!(member.may_place(), Ok(()));
+        let names: Vec<_> = member
+            .take_indications()
+            .iter()
+            .map(Indication::name)
+            .collect();
+        assert_eq!(
+            names.iter().filter(|n| **n == "on_marker_changed").count(),
+            3
+        );
+        assert_eq!(names.last(), Some(&"on_markers_ready"));
+    }
+
+    #[test]
+    fn a_newcomer_that_missed_its_admission_gets_the_catchup_again() {
+        let mut leader = Session::new(config("00000001", true), 0);
+        leader.placed(
+            ItemId {
+                owner: 0,
+                sequence: 1,
+            },
+            b"create",
+        );
+        let mut member = Session::new(config("00000002", false), 0);
+        member.request_join(0).unwrap();
+        let second = 1_000_000_000u64;
+
+        // The leader hears the request, admits, and runs the whole catch-up; the newcomer hears
+        // none of it (a blackout), so it is still a candidate.
+        let mut request = Vec::new();
+        member.tick(0, &mut request);
+        let mut lost = Vec::new();
+        let draft = cot_draft::decode(&request[0].wire).unwrap();
+        leader.on_draft(draft, &request[0].wire, 0, &mut lost);
+        admit_all(&mut leader, 0, &mut lost);
+        while let Some(frame) = leader.lane_next(second) {
+            leader.lane_sent(second, 0);
+            drop(frame);
+        }
+        assert_eq!(member.state, State::Candidate);
+
+        // It asks again a second later. The leader resends the record and the catch-up.
+        let mut request = Vec::new();
+        member.tick(second, &mut request);
+        let mut record = Vec::new();
+        let draft = cot_draft::decode(&request[0].wire).unwrap();
+        leader.on_draft(draft, &request[0].wire, second, &mut record);
+        assert_eq!(record.len(), 1);
+        for frame in &record {
+            let draft = cot_draft::decode(&frame.wire).unwrap();
+            member.on_draft(draft, &frame.wire, second, &mut Vec::new());
+        }
+        assert_eq!(member.state, State::Admitted);
+        member.on_marker(leader.live_markers()[0], b"create");
+        let mut barriers = 0;
+        for t in (second..6 * second).step_by(10_000_000) {
+            while let Some(frame) = leader.lane_next(t) {
+                leader.lane_sent(t, (frame.wire.len() as u64 + 56) * 8);
+                if let Ok(draft) = cot_draft::decode(&frame.wire) {
+                    barriers += 1;
+                    member.on_draft(draft, &frame.wire, t, &mut Vec::new());
+                }
+            }
+        }
+        assert_eq!(barriers, 1);
+        member.on_summary(0, member.epoch());
+        member.tick(6 * second, &mut Vec::new());
+        assert!(member.markers_ready());
+    }
+
+    #[test]
+    fn a_newcomer_that_hears_no_one_plays_after_one_window_with_markers_locked() {
+        let (_leader, mut member, _) = leader_and_admitted_newcomer(1);
+        let mut out = Vec::new();
+        member.tick(9_999_999_999, &mut out);
+        assert!(!member.ready());
+        member.tick(10_000_000_000, &mut out);
+        assert!(member.ready());
+        // No barrier arrived, so the marker lock holds: it has no time limit.
+        member.tick(60_000_000_000, &mut out);
+        assert!(!member.markers_ready());
+        assert_eq!(member.may_place(), Err(Refusal::NotReady));
+    }
+
+    #[test]
+    fn admit_join_is_refused_with_the_hicds_codes() {
+        let (mut leader, mut member, _) = leader_and_admitted_newcomer(0);
+        let mut out = Vec::new();
+        let stranger = Uid(0x0000_0009);
+        assert_eq!(
+            member.admit_join(stranger, None, 0, &mut out),
+            Err(Refusal::NotLeader)
+        );
+        // No request was heard from the stranger, so its capability is unknown.
+        assert_eq!(
+            leader.admit_join(stranger, None, 0, &mut out),
+            Err(Refusal::Capability)
+        );
+        assert!(out.is_empty());
+
+        // Fill the roster to its capacity of 8, then one more asks.
+        let ask = |leader: &mut Session, uid: u32| {
+            let request = Draft::Join(JoinRequest {
+                session: 0x1234_5678,
+                candidate: format!("{uid:08x}"),
+                tak_version: 1,
+                extensions: vec![AR_EXTENSION_ID],
+                time_us: 0,
+            });
+            leader.on_draft(request, b"", 0, &mut Vec::new());
+        };
+        for uid in 3..=8 {
+            ask(&mut leader, uid);
+            assert_eq!(
+                leader.admit_join(Uid(uid), Some(CellId(0)), 0, &mut out),
+                Ok(MemberIndex(uid - 1))
+            );
+        }
+        ask(&mut leader, 9);
+        assert_eq!(
+            leader.admit_join(Uid(9), Some(CellId(1)), 0, &mut out),
+            Err(Refusal::UnknownCell)
+        );
+        assert_eq!(
+            leader.admit_join(Uid(9), None, 0, &mut out),
+            Err(Refusal::RosterFull)
+        );
+        assert_eq!(leader.counters.refused_joins, 1);
+
+        leader.close_session(0, &mut out).unwrap();
+        assert_eq!(
+            leader.admit_join(Uid(9), None, 0, &mut out),
+            Err(Refusal::SessionClosed)
+        );
     }
 
     #[test]

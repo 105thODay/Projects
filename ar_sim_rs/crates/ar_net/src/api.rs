@@ -1,7 +1,7 @@
 //! The application interface: the HICD's calls, indications and refusal codes as Rust types.
 //!
 //! This module is an interface for review. Nothing implements `Calls` yet. `session` answers
-//! six of the calls directly (join, admit, leave, close, place, delete) and raises eight of
+//! six of the calls directly (join, admit, leave, close, place, delete) and raises seven of
 //! the indications; `ar_device` issues the calls and drains the indications.
 //!
 //! The rules it follows (HICD section 2):

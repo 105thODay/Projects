@@ -153,6 +153,20 @@ pub enum MarkerChange {
     Deleted,
 }
 
+/// Who may join a cell-profile session after its start (HICD 4.13, Decided 1 January 2027).
+/// A returning member is admitted under every policy. None of them authenticates anyone:
+/// a device declares its own identifier, and access control belongs to the radio and TAK.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AdmissionPolicy {
+    /// Returning members only.
+    Closed,
+    /// Also any device a present member sponsors.
+    #[default]
+    Sponsored,
+    /// Any device that asks, up to capacity.
+    Open,
+}
+
 /// What the display does with a member's avatar (`on_member_freshness`; display only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Freshness {
@@ -273,7 +287,7 @@ pub trait Indications {
     fn indication(&mut self, indication: Indication);
 }
 
-/// The HICD's seventeen controls (sections 4 and 5). Every call returns at once.
+/// The HICD's eighteen controls (sections 4 and 5). Every call returns at once.
 pub trait Calls {
     // Leader controls (HICD section 4).
 
@@ -282,8 +296,9 @@ pub trait Calls {
     /// group; cell 0 not built. Not yet enforced: the session takes its capacity from its config.
     fn create_session(&mut self, end_time: UtcMicros, capacity: u32) -> Result<SessionId, Refusal>;
 
-    /// 4.2. Proposed. Not built: a session starts in the match phase today.
-    fn start_match(&mut self) -> Result<(), Refusal>;
+    /// 4.2, 4.12. The party leader ends the lobby and names the policy for later joins.
+    /// Not built: a session starts in the match phase today.
+    fn start_match(&mut self, policy: AdmissionPolicy) -> Result<(), Refusal>;
 
     /// 4.3. With no cell named, the lowest-numbered cell with room. Built as
     /// `Session::admit_join`, without cells: the only cell is 0.
@@ -337,6 +352,10 @@ pub trait Calls {
 
     /// 5.7. Proposed (D-20). Not built.
     fn request_cell_change(&mut self, cell: CellId) -> Result<(), Refusal>;
+
+    /// 4.13. Any present member vouches for a candidate that has asked to join; the
+    /// writer's device then admits it. Cell profile, sponsored policy. Not built.
+    fn sponsor_join(&mut self, candidate: Uid) -> Result<(), Refusal>;
 }
 
 /// A pose in the mission frame: position in meters, then the quaternion in w x y z order.

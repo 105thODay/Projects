@@ -1121,7 +1121,7 @@ pub fn run(args: &Args) -> Result<(), String> {
 
         // L5 frames: urgent ones on three opportunities, the rest once (they retry on their own).
         for frame in l5_out.drain(..) {
-            if frame.urgent {
+            if frame.class == Class::Urgent {
                 queue_urgent(
                     &mut copies,
                     tick,
@@ -1148,7 +1148,7 @@ pub fn run(args: &Args) -> Result<(), String> {
         if let Some(s) = session.as_mut() {
             while let Some(frame) = s.lane_next(now) {
                 let bits = sender.bits(&frame.wire);
-                if frame.urgent {
+                if frame.class == Class::Urgent {
                     queue_urgent(
                         &mut copies,
                         tick,

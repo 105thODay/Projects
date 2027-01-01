@@ -61,63 +61,60 @@ pub const MAX_CELL_MEMBERS: u32 = 8;
 /// Retained items, live markers and tombstones together (Decided; kept at 64 players).
 pub const MARKER_CAP: usize = 50;
 
-/// Why a call was refused. One shared set (HICD section 2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Refusal {
-    NotLeader,
-    NotMember,
-    SessionClosed,
-    RosterFull,
-    Capability,
-    LeaderAbsent,
-    NotReady,
-    MarkerCap,
-    UnknownMarker,
-    LedgerFull,
-    TooLate,
-    CellLimit,
-    CellFull,
-    UnknownCell,
+/// Declares `Refusal` from one table, so each code is written once: its Rust name, the name
+/// the HICD gives it, and what it means.
+macro_rules! refusals {
+    ($($(#[$meaning:meta])* $variant:ident = $code:literal,)*) => {
+        /// Why a call was refused. One shared set (HICD section 2), so an application handles
+        /// each the same way whichever call returned it.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Refusal {
+            $($(#[$meaning])* $variant,)*
+        }
+
+        impl Refusal {
+            /// Every code, in the HICD's order.
+            pub const ALL: &'static [Refusal] = &[$(Refusal::$variant,)*];
+
+            /// The code as the HICD writes it.
+            pub fn code(self) -> &'static str {
+                match self {
+                    $(Refusal::$variant => $code,)*
+                }
+            }
+        }
+    };
 }
 
-impl Refusal {
-    /// Every code, in the HICD's order.
-    pub const ALL: [Refusal; 14] = [
-        Refusal::NotLeader,
-        Refusal::NotMember,
-        Refusal::SessionClosed,
-        Refusal::RosterFull,
-        Refusal::Capability,
-        Refusal::LeaderAbsent,
-        Refusal::NotReady,
-        Refusal::MarkerCap,
-        Refusal::UnknownMarker,
-        Refusal::LedgerFull,
-        Refusal::TooLate,
-        Refusal::CellLimit,
-        Refusal::CellFull,
-        Refusal::UnknownCell,
-    ];
-
-    /// The code as the HICD writes it.
-    pub fn code(self) -> &'static str {
-        match self {
-            Refusal::NotLeader => "NOT_LEADER",
-            Refusal::NotMember => "NOT_MEMBER",
-            Refusal::SessionClosed => "SESSION_CLOSED",
-            Refusal::RosterFull => "ROSTER_FULL",
-            Refusal::Capability => "CAPABILITY",
-            Refusal::LeaderAbsent => "LEADER_ABSENT",
-            Refusal::NotReady => "NOT_READY",
-            Refusal::MarkerCap => "MARKER_CAP",
-            Refusal::UnknownMarker => "UNKNOWN_MARKER",
-            Refusal::LedgerFull => "LEDGER_FULL",
-            Refusal::TooLate => "TOO_LATE",
-            Refusal::CellLimit => "CELL_LIMIT",
-            Refusal::CellFull => "CELL_FULL",
-            Refusal::UnknownCell => "UNKNOWN_CELL",
-        }
-    }
+refusals! {
+    /// Only the leader may make this call.
+    NotLeader = "NOT_LEADER",
+    /// The caller is not a member of the session.
+    NotMember = "NOT_MEMBER",
+    /// The session has closed.
+    SessionClosed = "SESSION_CLOSED",
+    /// The session already holds its capacity of players.
+    RosterFull = "ROSTER_FULL",
+    /// The device does not speak TAK version 1 with extension 8206.
+    Capability = "CAPABILITY",
+    /// The leader has not been heard, so no one can answer.
+    LeaderAbsent = "LEADER_ABSENT",
+    /// The caller's controls are still locked after its join.
+    NotReady = "NOT_READY",
+    /// The session already holds its 50 retained items.
+    MarkerCap = "MARKER_CAP",
+    /// No live marker has that identifier.
+    UnknownMarker = "UNKNOWN_MARKER",
+    /// The bandwidth ledger has no room for the frame now.
+    LedgerFull = "LEDGER_FULL",
+    /// The call came too late to take effect, as an extension after the end time.
+    TooLate = "TOO_LATE",
+    /// The session already holds its eight cells.
+    CellLimit = "CELL_LIMIT",
+    /// The cell already holds its eight members.
+    CellFull = "CELL_FULL",
+    /// No cell has that number.
+    UnknownCell = "UNKNOWN_CELL",
 }
 
 impl fmt::Display for Refusal {
@@ -266,6 +263,7 @@ impl Indication {
 /// Where the core delivers indications. One method, so a binding for another language wraps
 /// it in a callback or drains it into a queue the application polls.
 pub trait Indications {
+    /// Called once for each indication, in the order they were raised.
     fn indication(&mut self, indication: Indication);
 }
 
@@ -384,26 +382,18 @@ mod tests {
 
     #[test]
     fn the_refusal_codes_are_the_hicds_fourteen() {
-        let codes: Vec<&str> = Refusal::ALL.iter().map(|r| r.code()).collect();
-        assert_eq!(
-            codes,
-            [
-                "NOT_LEADER",
-                "NOT_MEMBER",
-                "SESSION_CLOSED",
-                "ROSTER_FULL",
-                "CAPABILITY",
-                "LEADER_ABSENT",
-                "NOT_READY",
-                "MARKER_CAP",
-                "UNKNOWN_MARKER",
-                "LEDGER_FULL",
-                "TOO_LATE",
-                "CELL_LIMIT",
-                "CELL_FULL",
-                "UNKNOWN_CELL",
-            ]
-        );
+        assert_eq!(Refusal::ALL.len(), 14);
+        // Each code is its Rust name in the HICD's spelling: NotLeader is NOT_LEADER.
+        for refusal in Refusal::ALL {
+            let mut spelled = String::new();
+            for letter in format!("{refusal:?}").chars() {
+                if letter.is_uppercase() && !spelled.is_empty() {
+                    spelled.push('_');
+                }
+                spelled.extend(letter.to_uppercase());
+            }
+            assert_eq!(refusal.code(), spelled);
+        }
     }
 
     #[test]

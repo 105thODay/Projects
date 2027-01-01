@@ -37,8 +37,10 @@ impl fmt::Display for ItemId {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
+    /// Where a session starts (HICD 4.2).
+    #[default]
     Lobby,
     Match,
     Closed,

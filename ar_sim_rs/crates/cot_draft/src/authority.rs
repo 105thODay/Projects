@@ -6,23 +6,39 @@ use super::{element, number, tak, DecodeError, Envelope};
 /// The low six bits of the writer term identify the writer. Membership has its own epoch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decision {
+    /// The ballot that elected the current writer.
     pub term: u64,
+    /// Counts every change to who is present.
     pub epoch: u32,
+    /// The session has ended.
     pub closed: bool,
+    /// One bit per roster index that has left and not returned.
     pub departed: u64,
+    /// Every uid ever admitted, by roster index.
     pub roster: Vec<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+/// What an authority message says. The letter in each comment is its code on the wire.
 pub enum Action {
+    /// `h`: the writer is alive; the number rises with each one.
     Heartbeat(u64),
+    /// `p`: a successor asks the voters whether they too have lost the writer.
     Probe,
+    /// `s`: a voter agrees that the writer is silent.
     Support,
+    /// `r`: a proposer asks the voters to promise its ballot.
     Prepare,
+    /// `v`: a voter promises, and reports the value it already accepted and that
+    /// value's ballot, if any.
     Promise(Option<(u64, Decision)>),
+    /// `a`: the proposer asks the voters to accept this record.
     Accept(Decision),
+    /// `k`: a voter accepts.
     Accepted,
+    /// `c`: the record is chosen; `voters` has one bit per seat that accepted it.
     Commit { voters: u8, value: Decision },
+    /// `q`: a peer that is behind asks for the revisions it missed.
     Sync,
 }
 
@@ -30,14 +46,19 @@ pub enum Action {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Authority {
     pub session: u32,
+    /// The sender's uid.
     pub sender: u32,
     pub revision: u64,
+    /// The ballot this message belongs to; its low six bits are its owner's roster index.
+    /// A heartbeat carries the writer's term here.
     pub ballot: u64,
     pub action: Action,
     pub time_us: i64,
 }
 
 impl Decision {
+    /// The record on the wire, as five comma-separated fields: term, epoch, closed,
+    /// departed mask, and the roster as eight hex digits per uid, run together.
     fn detail(&self) -> String {
         let roster = self
             .roster
@@ -54,6 +75,7 @@ impl Decision {
         )
     }
 
+    /// Reads a record back. The roster must hold 5 to 64 uids.
     fn parse(text: &str) -> Result<Self, DecodeError> {
         let mut parts = text.splitn(5, ',');
         let mut next = || parts.next().ok_or_else(invalid);
@@ -91,6 +113,7 @@ fn invalid() -> DecodeError {
 }
 
 impl Action {
+    /// The action on the wire: its letter, then its fields after colons.
     fn detail(&self) -> String {
         match self {
             Self::Heartbeat(n) => format!("h:{n}"),
@@ -138,6 +161,7 @@ impl Action {
     }
 }
 
+/// One authority message as a draft TAK message of type `t-x-ar-v`, stale after a second.
 pub(super) fn encode(m: &Authority) -> Vec<u8> {
     tak(Envelope {
         kind: "t-x-ar-v",

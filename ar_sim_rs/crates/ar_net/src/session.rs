@@ -704,12 +704,16 @@ impl Session {
         }
         match draft {
             Draft::Authority(m) => self.on_authority(m, t_ns, out),
+            // With succession the record travels only in commits; a plain record could
+            // let a returning founder reclaim the session, so it is rejected.
             Draft::Record(_) if self.succession.is_some() => self.counters.records_rejected += 1,
             Draft::Record(record) => self.apply_record(record, t_ns),
             Draft::Join(request) if self.config.leader && request.candidate != self.config.uid => {
                 self.on_join(request, t_ns, out)
             }
             Draft::Join(_) => {}
+            // With succession, a barrier counts only from the current writer at the
+            // current revision.
             Draft::Barrier(ref b)
                 if self.succession.is_some()
                     && (Some(&b.sender) != self.leader_uid.as_ref()
@@ -759,6 +763,7 @@ impl Session {
         }
     }
 
+    /// This device was admitted at `index`, by a record or by a committed revision.
     fn admit_self(&mut self, index: usize, t_ns: u64) {
         // Admitted: forget any earlier stay's catch-up and start this one's clocks.
         self.my_index = Some(index as i32);

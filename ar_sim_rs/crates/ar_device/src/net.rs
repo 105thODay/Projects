@@ -12,8 +12,9 @@
 //!   fixed     `id=<i> n=<n>`: every device holds its index from the start; no L5 messages.
 //!             The preflight and the qualification multicast check use it.
 //!   session   `role=leader|member uid=<8 hex> session=<8 hex>`: L5 per `ar_net::session`. Members
-//!             join (at `join_at_s`), are admitted, catch up and then send; one may leave and
-//!             rejoin (`leave_at_s`, `rejoin_at_s`); the leader closes at `close_at_s`.
+//!             join (at `join_at_s`), are admitted, catch up and then send.
+//!             Optional succession= lists at least five comma-separated UIDs in roster order.
+//!             Members can rejoin (`leave_at_s`, `rejoin_at_s`); the leader closes at `close_at_s`.
 //!
 //! Two CSV logs per device, for offline analysis on the host (clock offsets between phones
 //! are estimated there from matched send and receive times, so no clock sync is needed):
@@ -28,7 +29,7 @@
 //!
 //! t_ns counts from the process start on the monotonic clock. `kind` is the codec's integer
 //! code (0 to 5) or a draft kind (10 record, 11 join request, 12 barrier, 13 catch-up request,
-//! 14 marker delete). Disposition: 1 applied, 2 heard before admission, 3 sender not a member.
+//! 14 marker delete, 15 authority). Disposition: 1 applied, 2 heard before admission, 3 sender not a member.
 //! In session mode the log files are named by the session's `log_id`, not the roster index.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -45,16 +46,17 @@ use cot_draft::{Draft, ItemId};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::Args;
-use ar_net::api::{Indication, Refusal};
+use ar_net::api::{Indication, Refusal, Uid};
 use ar_net::ledger::{Class, Ledger};
 use ar_net::session::{Outgoing, Session, SessionConfig, MARKER_LOCAL_BASE};
 
 const MAX_REPAIR_LIST: usize = 32;
 const RESEND_HOLDOFF_NS: u64 = 100_000_000;
 /// Roster indices a session can issue; indices are never reused (R16).
-const SESSION_INDEX_SPACE: usize = 32;
+const SESSION_INDEX_SPACE: usize = 64;
 
 struct SessionArgs {
+    succession: Option<Vec<Uid>>,
     leader: bool,
     uid: String,
     session: u32,
@@ -153,7 +155,19 @@ impl Config {
             hex8(&uid, "uid")?;
             let session = hex8(&args.text("session", ""), "session")?;
             let close_at = args.number("close_at_s", -1.0)?;
+            let initial = args.text("succession", "");
+            let succession = if initial.is_empty() {
+                None
+            } else {
+                Some(
+                    initial
+                        .split(',')
+                        .map(|uid| hex8(uid, "succession UID").map(Uid))
+                        .collect::<Result<Vec<_>, _>>()?,
+                )
+            };
             Mode::Session(SessionArgs {
+                succession,
                 leader: role == "leader",
                 uid,
                 session,
@@ -502,6 +516,7 @@ fn sequence_of(message: &CotMessage) -> i64 {
 
 fn draft_sequence(draft: &Draft) -> (i32, i64) {
     match draft {
+        Draft::Authority(m) => (-2, m.revision as i64),
         Draft::Record(m) => (-2, m.revision as i64),
         Draft::Join(_) => (-2, 0),
         Draft::Barrier(m) => (-2, (m.markers.len() + m.tombstones.len()) as i64),
@@ -579,6 +594,9 @@ impl Receiver {
                 Ok(draft) => {
                     let decode_ns = decode_start.elapsed().as_nanos();
                     let own = match &draft {
+                        Draft::Authority(m) => {
+                            Some(m.sender) == u32::from_str_radix(&self.uid, 16).ok()
+                        }
                         Draft::Join(m) => m.candidate == self.uid,
                         Draft::CatchupRequest(m) => m.requester == self.uid,
                         Draft::Record(m) => m.leader == self.uid,
@@ -849,6 +867,12 @@ pub fn run(args: &Args) -> Result<(), String> {
 
     // The schedule of HICD calls this device issues: the harness plays the person.
     let (mut join_at, mut leave_at, mut rejoin_at, mut close_at) = match &config.mode {
+        Mode::Session(s) if s.succession.is_some() => (
+            Some(s.join_at_ns),
+            s.leave_at_ns,
+            s.rejoin_at_ns,
+            s.close_at_ns,
+        ),
         Mode::Session(s) if s.leader => (None, None, None, s.close_at_ns),
         Mode::Session(s) => (Some(s.join_at_ns), s.leave_at_ns, s.rejoin_at_ns, None),
         Mode::Fixed { .. } => (None, None, None, None),
@@ -856,8 +880,8 @@ pub fn run(args: &Args) -> Result<(), String> {
     let mut indications: std::collections::BTreeMap<&'static str, u64> = Default::default();
     let mut session = match &config.mode {
         Mode::Fixed { .. } => None,
-        Mode::Session(s) => Some(Session::new(
-            SessionConfig {
+        Mode::Session(s) => {
+            let cfg = SessionConfig {
                 session: s.session,
                 uid: s.uid.clone(),
                 leader: s.leader,
@@ -866,9 +890,14 @@ pub fn run(args: &Args) -> Result<(), String> {
                 catchup_bps: config.catchup_bps,
                 catchup_window_ns: s.catchup_window_ns,
                 end_us: utc_base_us + (config.duration_ns / 1000) as i64,
-            },
-            utc_base_us,
-        )),
+            };
+            Some(if let Some(initial) = &s.succession {
+                Session::with_succession(cfg, utc_base_us, initial, 0)
+                    .map_err(|r| format!("invalid succession roster: {r}"))?
+            } else {
+                Session::new(cfg, utc_base_us)
+            })
+        }
     };
     let (fixed_id, uid) = match &config.mode {
         Mode::Fixed { id, .. } => (*id, String::new()),
@@ -901,12 +930,12 @@ pub fn run(args: &Args) -> Result<(), String> {
         present: AtomicU64::new(if session.is_some() {
             0
         } else {
-            (1u64 << participants.min(63)) - 1
+            u64::MAX >> (64 - participants.min(64))
         }),
         roster: AtomicU64::new(if session.is_some() {
             0
         } else {
-            (1u64 << participants.min(63)) - 1
+            u64::MAX >> (64 - participants.min(64))
         }),
     });
     let stop = Arc::new(AtomicBool::new(false));
@@ -1049,7 +1078,7 @@ pub fn run(args: &Args) -> Result<(), String> {
         let ready = match session.as_mut() {
             None => true,
             Some(s) => {
-                if close_at.is_some_and(|at| now >= at) {
+                if close_at.is_some_and(|at| now >= at) && s.is_leader() && !s.authority_pending() {
                     close_at = None;
                     s.close_session(now, &mut l5_out)
                         .map_err(|refusal| format!("close_session refused: {refusal}"))?;

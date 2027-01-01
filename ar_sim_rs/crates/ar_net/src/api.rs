@@ -1,7 +1,7 @@
 //! The application interface: the HICD's calls, indications and refusal codes as Rust types.
 //!
 //! This module is an interface for review. Nothing implements `Calls` yet. `session` answers
-//! six of the calls directly (join, admit, leave, close, place, delete) and raises seven of
+//! six of the calls directly (join, admit, leave, close, place, delete) and raises eight of
 //! the indications; `ar_device` issues the calls and drains the indications.
 //!
 //! The rules it follows (HICD section 2):
@@ -29,7 +29,7 @@ pub struct SessionId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Uid(pub u32);
 
-/// A roster index. The leader holds 0; indices are never reused (R16).
+/// A roster index. The founder holds 0; indices are never reused (R16).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MemberIndex(pub u32);
 
@@ -220,7 +220,7 @@ pub enum Indication {
     ExpiryWarning { minutes_left: u32 },
     /// All members: the end time nears. Proposed (D-01). Not built.
     SessionCountdown { seconds_left: u32 },
-    /// All members: a transfer revision arrived. Open (D-06). Not built.
+    /// All members: a new writer was confirmed in automatic mode. Manual D-06 stays open.
     LeadershipChanged { leader: Uid },
     /// All members: close, expiry, or a lost session. Decided (R14, R15). Built, close only.
     SessionDissolved(Dissolved),

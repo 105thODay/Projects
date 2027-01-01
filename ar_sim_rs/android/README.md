@@ -119,9 +119,10 @@ repair), `--session-size`, and `--fixed` for L4 alone with fixed indices.
   ("from every member") deadlocks when two newcomers are admitted together; ordering by index cannot. A
   newcomer still waiting a full catch-up window (10 s) after its catch-up becomes ready anyway, and the report
   says "timeout".
-- **What L5 does not do yet:** transfer leadership, remove a member, extend the session, or refuse a join with
-  a reason the candidate sees (the leader just stays silent); these await rulings (HICD D-02, D-06, D-07). The
-  blackout is emulated in the receiving process, not on the radio.
+- The default traffic controller retains founder-only leadership. The device binary supports
+  [automatic succession](../experiments/automatic_succession/) with an agreed initial roster.
+  Explicit transfer to a named successor, removal, session extension and wire-level refusal
+  reasons remain open. The receiving process emulates blackouts.
 
 ## Testing the harness without phones
 

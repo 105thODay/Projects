@@ -1,6 +1,8 @@
 //! L5, the session layer, per the Network Layer ICD (sections 8.6, 8.7, 9) and the HICD.
 //!
-//! One leader creates the session, admits candidates, readmits a returning member at its old
+//! The default session has a fixed writer. Session::with_succession starts from an
+//! agreed roster and confirms each session revision with three of five voters.
+//! In both modes one leader creates the session, admits candidates, readmits a returning member at its old
 //! index, marks a member departed when it drops its own track, relays the retained set to every
 //! newcomer (tombstones first, then markers, then a snapshot barrier) on the catch-up lane, and
 //! closes the session. Every member keeps the retained set: live markers and tombstones, at most
@@ -14,8 +16,9 @@
 //!
 //! The wait by index refines the R17 proposal ("a summary from every member"), which deadlocks
 //! when two newcomers are admitted together: each would wait for the other's first summary.
-//! Ordering the wait by roster index cannot form a cycle, since index 0, the leader, is always
-//! ready. A newcomer still waiting on summaries a full catch-up window after its admission
+//! Ordering the wait by roster index cannot form a cycle, since the lowest present index waits for
+//! nobody. The founder keeps index 0 even after automatic succession.
+//! A newcomer still waiting on summaries a full catch-up window after its admission
 //! becomes play-ready anyway and says so (Proposed), so one silent member cannot hold it
 //! forever. The marker lock has no time limit.
 //!
@@ -29,6 +32,8 @@
 //!   * drains `take_indications` (for the application) and `take_notes` (for the log).
 //!
 //! Every time is nanoseconds on the caller's monotonic clock, named `t_ns`.
+
+mod succession;
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -61,6 +66,8 @@ pub mod kind {
     pub const CATCHUP_REQUEST: i32 = 13;
     /// A marker delete; kept as the marker's tombstone.
     pub const DELETE: i32 = 14;
+    /// Automatic succession and quorum-confirmed session revisions.
+    pub const AUTHORITY: i32 = 15;
 }
 
 const SECOND_NS: u64 = 1_000_000_000;
@@ -206,7 +213,9 @@ pub struct Session {
     utc_base_us: i64,
 
     // The latest session record: written by the leader, applied by everyone else.
-    /// The first leader heard; a record from anyone else is rejected (NET-014).
+    /// Present only for the opt-in fixed-voter session.
+    succession: Option<succession::Succession>,
+    /// Founder in ordinary mode, last confirmed writer in automatic mode.
     leader_uid: Option<String>,
     /// Counts every change to the record; a member applies only a higher one.
     revision: u64,
@@ -366,6 +375,9 @@ impl Session {
         serde_json::json!({
             "role": if self.config.leader { "leader" } else { "member" },
             "uid": self.config.uid,
+            "leader_uid": self.leader_uid,
+            "writer_term": self.writer_term(),
+            "authority_pending": self.authority_pending(),
             "state": self.state.name(),
             "index": self.my_index,
             "epoch": self.epoch,
@@ -481,18 +493,27 @@ impl Session {
             self.note("refused_join", if capable { 4 } else { 1 }, 0, 0);
             return;
         };
-        let known = self.roster.iter().position(|uid| *uid == request.candidate);
+        let candidate_uid = if self.succession.is_some() {
+            format!("{candidate:08x}")
+        } else {
+            request.candidate
+        };
+        let known = self.roster.iter().position(|uid| *uid == candidate_uid);
         if known.is_some_and(|index| !self.departed.contains(&(index as u32))) {
             // A device still asking was not admitted when its catch-up ran, so it set those
             // frames aside: resend the record, at most twice a second, and run the catch-up
             // again.
-            let last = self.record_resent.get(&request.candidate).copied();
+            let last = self.record_resent.get(&candidate_uid).copied();
             if last.is_none_or(|last| t_ns >= last + RECORD_RESEND_HOLDOFF_NS) {
-                self.record_resent.insert(request.candidate, t_ns);
-                out.push(self.record_out(t_ns));
+                self.record_resent.insert(candidate_uid, t_ns);
+                if self.succession.is_some() {
+                    self.repair_join(t_ns, out);
+                } else {
+                    out.push(self.record_out(t_ns));
+                }
                 self.start_catchup(t_ns);
             }
-        } else if self.pending_joins.insert(request.candidate) {
+        } else if self.pending_joins.insert(candidate_uid) {
             let candidate = Uid(candidate);
             self.indications.push(Indication::JoinRequest { candidate });
         }
@@ -503,6 +524,8 @@ impl Session {
     /// the only cell is 0. A candidate with no request on hand is refused as `Capability`:
     /// its capability is unknown. A refusal clears the request; the candidate's next one,
     /// a second later, raises `JoinRequest` again.
+    /// With automatic succession, Ok reserves a proposed index only. Wait for
+    /// RosterChanged before treating the candidate as admitted.
     pub fn admit_join(
         &mut self,
         candidate: Uid,
@@ -534,6 +557,14 @@ impl Session {
             }
             return Err(Refusal::RosterFull);
         }
+        if self.succession.is_some() {
+            return self.queue_admission(
+                candidate.0,
+                known.unwrap_or(self.roster.len()),
+                t_ns,
+                out,
+            );
+        }
         let index = match known {
             Some(index) => {
                 self.departed.remove(&(index as u32));
@@ -555,7 +586,28 @@ impl Session {
 
     /// A member dropped its own track (HICD `leave_session`): the leader marks it departed.
     pub fn on_drop_track(&mut self, index: i32, t_ns: u64, out: &mut Vec<Outgoing>) {
-        let member = self.config.leader && index > 0 && (index as usize) < self.roster.len();
+        let member = self.is_leader()
+            && index >= 0
+            && Some(index) != self.my_index
+            && (index as usize) < self.roster.len();
+        if let Some(s) = self.succession.as_mut() {
+            // A departing writer cannot confirm its own removal. Remember the explicit
+            // drop, so the winner can propose it after takeover. Silence alone never
+            // changes membership.
+            if self.state == State::Ready
+                && index >= 0
+                && (index as usize) < self.roster.len()
+                && Some(index) != self.my_index
+                && !self.departed.contains(&(index as u32))
+                && (member || self.leader_uid.as_ref() == self.roster.get(index as usize))
+            {
+                s.remember_drop(index as usize);
+                if member {
+                    self.flush_drops(t_ns, out);
+                }
+            }
+            return;
+        }
         if member && self.departed.insert(index as u32) {
             self.counters.departures_marked += 1;
             self.roster_revision("departure_marked", index as usize, t_ns, out);
@@ -591,7 +643,7 @@ impl Session {
     /// The next catch-up frame due on the lane, if any; call `lane_sent` once it goes out.
     /// Items go at the lane's rate as repair; the barrier that ends a run goes urgently.
     pub fn lane_next(&mut self, t_ns: u64) -> Option<Outgoing> {
-        if !self.config.leader || t_ns < self.lane_next_ns {
+        if !self.is_leader() || t_ns < self.lane_next_ns {
             return None;
         }
         loop {
@@ -651,11 +703,17 @@ impl Session {
             return;
         }
         match draft {
+            Draft::Authority(m) => self.on_authority(m, t_ns, out),
+            Draft::Record(_) if self.succession.is_some() => self.counters.records_rejected += 1,
             Draft::Record(record) => self.apply_record(record, t_ns),
             Draft::Join(request) if self.config.leader && request.candidate != self.config.uid => {
                 self.on_join(request, t_ns, out)
             }
             Draft::Join(_) => {}
+            Draft::Barrier(ref b)
+                if self.succession.is_some()
+                    && (Some(&b.sender) != self.leader_uid.as_ref()
+                        || b.revision != self.revision) => {}
             Draft::Barrier(barrier) => self.on_barrier(barrier, t_ns),
             Draft::CatchupRequest(request) => self.on_catchup_request(request, t_ns),
             Draft::Delete(delete) => self.apply_delete(&delete, wire),
@@ -694,25 +752,30 @@ impl Session {
         let mine = self.roster.iter().position(|uid| *uid == self.config.uid);
         let mine = mine.filter(|index| !self.departed.contains(&(*index as u32)));
         if let (State::Candidate, Some(index)) = (self.state, mine) {
-            // Admitted: forget any earlier stay's catch-up and start this one's clocks.
-            self.my_index = Some(index as i32);
-            self.state = State::Admitted;
-            self.admitted_at_ns = t_ns;
-            self.admitted_epoch = self.epoch;
-            self.barrier = None;
-            self.markers_ready = false;
-            self.heard_at_epoch.clear();
-            self.next_catchup_request_ns =
-                t_ns + self.config.catchup_window_ns + NO_BARRIER_GRACE_NS;
-            let waited = self.first_join_ns.map_or(-1, |first| (t_ns - first) as i64);
-            self.note("admitted", index as i64, epoch, waited);
-            let (index, cell) = (MemberIndex(index as u32), CellId(0));
-            self.indications
-                .push(Indication::Admission(Admission::Admitted { index, cell }));
+            self.admit_self(index, t_ns);
         }
         if self.epoch != epoch_before && self.index().is_some() {
             self.roster_changed();
         }
+    }
+
+    fn admit_self(&mut self, index: usize, t_ns: u64) {
+        // Admitted: forget any earlier stay's catch-up and start this one's clocks.
+        self.my_index = Some(index as i32);
+        self.state = State::Admitted;
+        self.admitted_at_ns = t_ns;
+        self.admitted_epoch = self.epoch;
+        self.barrier = None;
+        self.markers_ready = false;
+        self.heard_at_epoch.clear();
+        self.next_catchup_request_ns = t_ns + self.config.catchup_window_ns + NO_BARRIER_GRACE_NS;
+        let waited = self
+            .first_join_ns
+            .map_or(-1, |first| t_ns.saturating_sub(first) as i64);
+        self.note("admitted", index as i64, i64::from(self.epoch), waited);
+        let (index, cell) = (MemberIndex(index as u32), CellId(0));
+        self.indications
+            .push(Indication::Admission(Admission::Admitted { index, cell }));
     }
 
     /// The leader's snapshot of the retained set. A newcomer keeps the first one it hears
@@ -781,25 +844,38 @@ impl Session {
     }
 
     /// HICD 5.5 `leave_session`. The caller then sends its own track with stale before start;
-    /// the leader marks it departed when that arrives. The leader may not leave (HICD D-06:
-    /// it must transfer or close first). The HICD lists no code for that case (D-24), so it
-    /// is refused as `NotMember` until one is ruled.
+    /// the leader marks it departed when that arrives. Fixed writers must close first.
+    /// An automatic writer stops heartbeats and voting. Its peers still run the full
+    /// election before the successor can confirm the explicit departure.
     pub fn leave_session(&mut self) -> Result<(), Refusal> {
-        let Some(index) = self.index().filter(|_| !self.config.leader) else {
+        let Some(index) = self
+            .index()
+            .filter(|_| !self.config.leader || self.succession.is_some())
+        else {
             return Err(Refusal::NotMember);
         };
+        if let Some(s) = self.succession.as_mut() {
+            s.cancel_round();
+            self.config.leader = false;
+            self.lane.clear();
+            self.pending_joins.clear();
+        }
         self.state = State::Left;
         self.note("left", i64::from(index), i64::from(self.epoch), 0);
         Ok(())
     }
 
-    /// HICD 4.5 `close_session`. Pushes the final record revision, phase closed, to `out`.
+    /// HICD 4.5 close_session. In automatic mode Ok queues a proposal. Only
+    /// SessionDissolved confirms closure, including on the proposing writer.
     pub fn close_session(&mut self, t_ns: u64, out: &mut Vec<Outgoing>) -> Result<(), Refusal> {
         if !self.config.leader {
             return Err(Refusal::NotLeader);
         }
         if self.phase == Phase::Closed {
             return Err(Refusal::SessionClosed);
+        }
+        if self.succession.is_some() {
+            return self.queue_close(t_ns, out);
         }
         self.phase = Phase::Closed;
         self.revision += 1;
@@ -867,11 +943,16 @@ impl Session {
 
     /// Advances the session to `t_ns` and pushes the frames it wants sent now to `out`.
     pub fn tick(&mut self, t_ns: u64, out: &mut Vec<Outgoing>) {
+        if self.succession.is_some() {
+            self.authority_tick(t_ns, out);
+        }
         match self.state {
             // A leader with no one admitted yet announces the session once a second.
             State::Ready if self.config.leader => {
                 let last = self.record_resent.get("").copied();
-                let alone = self.revision == 1 && self.counters.admissions == 0;
+                let alone = self.succession.is_none()
+                    && self.revision == 1
+                    && self.counters.admissions == 0;
                 if alone && last.is_none_or(|last| t_ns >= last + JOIN_RETRY_NS) {
                     self.record_resent.insert(String::new(), t_ns);
                     out.push(self.record_out(t_ns));

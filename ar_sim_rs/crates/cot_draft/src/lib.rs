@@ -7,6 +7,7 @@
 //! | Join request | `t-x-ar-j` | `arj`, plus binary contact and takv presence | L5 |
 //! | Snapshot barrier | `t-x-ar-b` | `arb` | L5 |
 //! | Catch-up request | `t-x-ar-q` | `arq` | L5 |
+//! | Session authority | t-x-ar-v | arv | L5 |
 //! | Marker delete | `t-x-d-d` | `link`, `__forcedelete`, `ard` | L7 |
 //!
 //! They live outside `cot_codec` so that crate stays byte-identical to the C++ reference: these
@@ -18,6 +19,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+pub mod authority;
+use authority::{Action, Authority};
 
 const TAK_HEADER: [u8; 3] = [0xBF, 0x01, 0xBF];
 /// The AR detail extension's identifier, advertised in join requests (ruling R13).
@@ -122,6 +125,7 @@ pub struct MarkerDelete {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Draft {
     Record(SessionRecord),
+    Authority(Authority),
     Join(JoinRequest),
     Barrier(Barrier),
     CatchupRequest(CatchupRequest),
@@ -133,6 +137,7 @@ impl Draft {
     pub fn kind_code(&self) -> i32 {
         match self {
             Draft::Record(_) => 10,
+            Draft::Authority(_) => 15,
             Draft::Join(_) => 11,
             Draft::Barrier(_) => 12,
             Draft::CatchupRequest(_) => 13,
@@ -143,6 +148,7 @@ impl Draft {
     pub fn session(&self) -> u32 {
         match self {
             Draft::Record(m) => m.session,
+            Draft::Authority(m) => m.session,
             Draft::Join(m) => m.session,
             Draft::Barrier(m) => m.session,
             Draft::CatchupRequest(m) => m.session,
@@ -422,6 +428,7 @@ fn tak(envelope: Envelope<'_>) -> Vec<u8> {
 /// The message on the wire: TAK Protocol v1 mesh framing, detail as XML text.
 pub fn encode(draft: &Draft) -> Vec<u8> {
     match draft {
+        Draft::Authority(m) => authority::encode(m),
         Draft::Record(m) => tak(Envelope {
             kind: "t-x-ar-m",
             uid: format!("{:08x}.m", m.session),
@@ -552,7 +559,9 @@ pub fn encode(draft: &Draft) -> Vec<u8> {
 
 // ----------------------------------------------------------------------------- decode
 
-const DRAFT_TYPES: [&str; 5] = ["t-x-ar-m", "t-x-ar-j", "t-x-ar-b", "t-x-ar-q", "t-x-d-d"];
+const DRAFT_TYPES: [&str; 6] = [
+    "t-x-ar-v", "t-x-ar-m", "t-x-ar-j", "t-x-ar-b", "t-x-ar-q", "t-x-d-d",
+];
 
 /// Decodes a draft kind, or returns [`DecodeError::NotDraft`] for anything else.
 pub fn decode(wire: &[u8]) -> Result<Draft, DecodeError> {
@@ -606,6 +615,14 @@ pub fn decode(wire: &[u8]) -> Result<Draft, DecodeError> {
         text.split(',').map(|n| number(n, "list entry")).collect()
     };
     match kind.as_str() {
+        "t-x-ar-v" => Ok(Draft::Authority(Authority {
+            session: hex8(&get("arv", "s")?, "session")?,
+            sender: hex8(&get("arv", "sd")?, "sender")?,
+            revision: number(&get("arv", "r")?, "revision")?,
+            ballot: number(&get("arv", "b")?, "ballot")?,
+            action: Action::parse(&get("arv", "a")?)?,
+            time_us,
+        })),
         "t-x-ar-m" => {
             let roster: Vec<String> = match get("arm", "ro")?.as_str() {
                 "" => Vec::new(),

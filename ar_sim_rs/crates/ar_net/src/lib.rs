@@ -2,17 +2,21 @@
 //!
 //! An application (a game, an ATAK plugin) links this crate and nothing below it. The crate
 //! holds no socket and reads no clock: the caller feeds it what was heard and the time, and
-//! sends what it hands back. A runtime that owns the socket and the send clock will sit on top.
+//! sends what it hands back. `ar_device` is one such caller; a runtime that owns the socket
+//! and the send thread for any application is still to come.
 //!
-//!   api       the HICD's calls, indications and refusal codes, as Rust types. An interface
-//!             for review: nothing implements `Calls` yet.
-//!   session   L5: leader, admission, the retained set, catch-up and readiness (Network Layer
-//!             ICD 8.6, 8.7, 9), with split readiness. It answers the join, admit, leave, close,
-//!             place and delete calls with the HICD's refusal codes and raises indications;
-//!             `ar_device` issues the calls.
-//!   ledger    the NET-002 rolling ledger and its admission rules (Network Layer ICD 7).
-//!             Moved unchanged from `ar_device`.
+//!   api        the HICD's calls, indications and refusal codes, as Rust types. An interface
+//!              for review: `Session` and `Transport` answer most of it by inherent methods,
+//!              and nothing implements the `Calls` trait yet.
+//!   transport  L4: one device's whole protocol (Network Layer ICD 3, 7, 8.1 to 8.5). Urgent
+//!              frames in three copies, the event store and resend, gap detection, frame
+//!              filing, the schedules, and the ledger, with the session on top.
+//!   session    L5: leader, admission, the retained set, catch-up and split readiness (ICD
+//!              8.6, 8.7, 9); the lobby, `start_match`, admission by policy, and the cell
+//!              session's vote and self-close (ICD 15, HICD 4.11 to 4.13).
+//!   ledger     the NET-002 rolling ledger and its admission rules (ICD 7).
 
 pub mod api;
 pub mod ledger;
 pub mod session;
+pub mod transport;

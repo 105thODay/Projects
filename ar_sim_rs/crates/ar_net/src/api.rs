@@ -399,7 +399,9 @@ pub struct InputId {
 
 /// What a renderer exchanges every frame. The HICD does not cover this surface (its section
 /// 5.6 only lists the trigger pull), so everything here is a proposal with no document behind
-/// it yet. `ar_device` generates this traffic itself today.
+/// it yet. `Transport::set_avatar` and `Transport::send_input` build it, with one difference:
+/// an input carries the codec's present event fields (a pose and a position), since the ICD
+/// defines no opaque payload field yet.
 pub trait RealTime {
     /// The caller's newest pose and velocity. The core samples it at the state rate (15 Hz in
     /// the cell, 3 Hz to the session); calling faster costs nothing on the air.

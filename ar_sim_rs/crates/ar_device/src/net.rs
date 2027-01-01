@@ -1,11 +1,12 @@
 //! L4 live traffic per the Network Layer ICD, over UDP multicast between phones, with L5
 //! sessions on top when asked.
 //!
-//! Each device runs one process. It sends its own avatar state, network summaries,
-//! calibration and urgent events (three copies on consecutive send opportunities), places and
-//! deletes markers, and answers repair requests for its events. Every frame passes the
-//! rolling ledger first. The receiver thread decodes everything it hears, finds gaps from
-//! summaries and asks for repair.
+//! Each device runs one process around one `ar_net::transport::Transport`, which holds the
+//! whole protocol: avatar state, summaries, calibration, urgent events in three copies,
+//! repair, the ledger and the session. This program owns what the library does not: the
+//! socket, the 90 Hz send clock, the receive thread, and the logs. It also plays the
+//! person: it moves the avatar, makes inputs, places and deletes markers, and issues the
+//! session calls on a schedule.
 //!
 //! Two modes:
 //!
@@ -32,26 +33,23 @@
 //! 14 marker delete, 15 authority). Disposition: 1 applied, 2 heard before admission, 3 sender not a member.
 //! In session mode the log files are named by the session's `log_id`, not the roster index.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cot_codec::{CotCodec, CotMessage, MessageKind, Operation, WireForm, ENTITY_STRIDE};
-use cot_draft::{Draft, ItemId};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::Args;
-use ar_net::api::{Indication, Refusal, Uid};
-use ar_net::ledger::{Class, Ledger};
-use ar_net::session::{Outgoing, Session, SessionConfig, MARKER_LOCAL_BASE};
+use ar_net::api::{Indication, Pose, Position, Refusal, Uid};
+use ar_net::ledger::Class;
+use ar_net::session::{Session, SessionConfig};
+use ar_net::transport::{fnv1a, Avatar, Fix, Trace, Transport, TransportConfig};
 
-const MAX_REPAIR_LIST: usize = 32;
-const RESEND_HOLDOFF_NS: u64 = 100_000_000;
 /// Roster indices a session can issue; indices are never reused (R16).
 const SESSION_INDEX_SPACE: usize = 64;
 
@@ -279,173 +277,6 @@ impl Rng {
     }
 }
 
-fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
-}
-
-/// What the receiver hands the main loop.
-enum Action {
-    RequestRepair {
-        owner: i32,
-        missing: Vec<i64>,
-    },
-    Resend {
-        sequences: Vec<i64>,
-    },
-    Draft {
-        draft: Draft,
-        wire: Vec<u8>,
-        t_ns: u64,
-    },
-    Marker {
-        item: ItemId,
-        wire: Vec<u8>,
-    },
-    Summary {
-        sender: i32,
-        epoch: u32,
-    },
-    DropTrack {
-        sender: i32,
-        t_ns: u64,
-    },
-}
-
-/// What the main loop tells the receiver about membership, so it can file each frame.
-struct Gate {
-    my_index: AtomicI32,
-    present: AtomicU64,
-    roster: AtomicU64,
-}
-
-impl Gate {
-    fn bit(mask: u64, index: i32) -> bool {
-        (0..64).contains(&index) && mask & (1u64 << index) != 0
-    }
-}
-
-/// Builds every message this device sends, with real field values.
-struct Builder {
-    id: i32,
-    n: i32,
-    epoch: i32,
-    utc_base_us: i64,
-}
-
-impl Builder {
-    fn utc(&self, t_ns: u64) -> i64 {
-        self.utc_base_us + (t_ns / 1000) as i64
-    }
-
-    fn base(&self, kind: MessageKind, t_ns: u64) -> CotMessage {
-        let utc = self.utc(t_ns);
-        CotMessage {
-            kind,
-            time_us: utc,
-            stale_us: utc + 10_000_000,
-            owner: self.id,
-            sender: self.id,
-            clock_epoch: 1,
-            clock_uncertainty_us: 1000,
-            frame_epoch: 1,
-            calibration_epoch: 4,
-            ce: 9_999_999.0,
-            le: 9_999_999.0,
-            ..CotMessage::default()
-        }
-    }
-
-    fn event(&self, sequence: i64, onset_ns: u64, t_ns: u64, local: i64) -> CotMessage {
-        let mut m = self.base(MessageKind::Event, t_ns);
-        let onset = self.utc(onset_ns);
-        m.entity = i64::from(self.id) * ENTITY_STRIDE + local;
-        m.sequence = sequence;
-        m.authority_epoch = 1;
-        m.revision = 1;
-        m.sample_us = onset - 1200;
-        m.onset_us = onset;
-        m.deadline_us = onset + 100_000;
-        m.pose[3] = 0.923_879_5;
-        m.pose[4] = 0.0;
-        m.pose[5] = 0.0;
-        m.pose[6] = 0.382_683_4;
-        m.operation = Operation::Create;
-        m.expiry_us = onset + 30_000_000;
-        m.value = sequence as u64;
-        m.stale_us = m.expiry_us;
-        m.lat = 35.012_481_1 + 1e-6 * f64::from(self.id);
-        m.lon = -116.456_610_2;
-        m.hae = 713.3;
-        m.ce = 1.5;
-        m.le = 2.0;
-        m
-    }
-
-    fn state(&self, sequence: i64, t_ns: u64) -> CotMessage {
-        let mut m = self.base(MessageKind::State, t_ns);
-        let phase = t_ns as f64 * 1e-9;
-        m.entity = i64::from(self.id) * ENTITY_STRIDE;
-        m.sequence = sequence;
-        m.authority_epoch = 1;
-        m.revision = (sequence % 1_000_000_000) as i32;
-        m.sample_us = m.time_us;
-        m.pose = [
-            10.0 + 2.0 * phase.sin() + f64::from(self.id),
-            -7.6543 + phase.cos(),
-            1.6123,
-            0.965_925_8,
-            0.012_345_7,
-            -0.003_456_7,
-            0.258_819_0,
-        ];
-        m.velocity = [2.0 * phase.cos(), -phase.sin(), 0.012];
-        m.stale_us = m.time_us + 2_000_000;
-        m.lat = 35.012_276_6;
-        m.lon = -116.456_653_5;
-        m.hae = 713.9;
-        m.ce = 1.5;
-        m.le = 2.0;
-        m
-    }
-
-    /// This member's own track withdrawn (HICD leave_session): stale before start.
-    fn drop_track(&self, sequence: i64, t_ns: u64) -> CotMessage {
-        let mut m = self.state(sequence, t_ns);
-        m.stale_us = m.time_us - 1000;
-        m
-    }
-
-    fn summary(&self, highest: i64, ack_owner: i32, ack_sequence: i64, t_ns: u64) -> CotMessage {
-        let mut m = self.base(MessageKind::Control, t_ns);
-        m.highest_sequence = highest;
-        m.clock_offset_us = 0;
-        m.membership_epoch = self.epoch;
-        m.ack_owner = ack_owner;
-        m.ack_sequence = ack_sequence;
-        m.calibration_delta = [0.0712, -0.0333, 0.0041, 0.001_234];
-        m
-    }
-
-    fn calibration(&self, t_ns: u64) -> CotMessage {
-        let mut m = self.base(MessageKind::Calibration, t_ns);
-        m.sample_us = m.time_us;
-        m.calibration_epoch = 5;
-        m.calibration_source = 1;
-        m.calibration_reference = (self.id + 1) % self.n;
-        m.calibration_delta = [0.0812, -0.0333, 0.0041, 0.001_834];
-        m
-    }
-
-    fn repair_request(&self, owner: i32, missing: Vec<i64>, t_ns: u64) -> CotMessage {
-        let mut m = self.base(MessageKind::RepairRequest, t_ns);
-        m.request_owner = owner;
-        m.missing = missing;
-        m
-    }
-}
-
 /// The cell's own multicast group: the session group's address with the last octet raised by
 /// one plus the cell index, on the same port.
 fn cell_group(config: &Config) -> Option<SocketAddrV4> {
@@ -505,331 +336,6 @@ fn open_socket(config: &Config) -> Result<UdpSocket, String> {
     Ok(socket.into())
 }
 
-fn sequence_of(message: &CotMessage) -> i64 {
-    match message.kind {
-        MessageKind::Event | MessageKind::State => message.sequence,
-        MessageKind::Control | MessageKind::RepairStatus => message.highest_sequence,
-        MessageKind::RepairRequest => i64::from(message.request_owner),
-        MessageKind::Calibration => message.sample_us,
-    }
-}
-
-fn draft_sequence(draft: &Draft) -> (i32, i64) {
-    match draft {
-        Draft::Authority(m) => (-2, m.revision as i64),
-        Draft::Record(m) => (-2, m.revision as i64),
-        Draft::Join(_) => (-2, 0),
-        Draft::Barrier(m) => (-2, (m.markers.len() + m.tombstones.len()) as i64),
-        Draft::CatchupRequest(m) => (-2, m.missing.len() as i64),
-        Draft::Delete(m) => (m.deleter, m.target.sequence),
-    }
-}
-
-/// Whether an event creates a marker (a retained item) rather than an input's effect.
-fn is_marker(message: &CotMessage) -> bool {
-    message.kind == MessageKind::Event
-        && message.entity.rem_euclid(ENTITY_STRIDE) >= MARKER_LOCAL_BASE
-}
-
-struct ReceiveReport {
-    frames: u64,
-    decode_failures: u64,
-    blackout_drops: u64,
-    own_dropped: u64,
-    before_admission: u64,
-    not_member: u64,
-}
-
-struct Receiver {
-    socket: UdpSocket,
-    codec: CotCodec,
-    uid: String,
-    participants: usize,
-    start: Instant,
-    blackout: (u64, u64, u64),
-    stop: Arc<AtomicBool>,
-    gate: Arc<Gate>,
-    actions: mpsc::Sender<Action>,
-    log: BufWriter<File>,
-}
-
-impl Receiver {
-    fn run(mut self) -> std::io::Result<ReceiveReport> {
-        let (blackout_ns, every_ns, warmup_ns) = self.blackout;
-        let mut buffer = vec![0u8; 2048];
-        let mut received: Vec<HashSet<i64>> = vec![HashSet::new(); self.participants];
-        let mut report = ReceiveReport {
-            frames: 0,
-            decode_failures: 0,
-            blackout_drops: 0,
-            own_dropped: 0,
-            before_admission: 0,
-            not_member: 0,
-        };
-        while !self.stop.load(Ordering::Relaxed) {
-            let length = match self.socket.recv_from(&mut buffer) {
-                Ok((length, _)) => length,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue
-                }
-                Err(error) => return Err(error),
-            };
-            let t_ns = self.start.elapsed().as_nanos() as u64;
-            if blackout_ns > 0 && t_ns >= warmup_ns && (t_ns - warmup_ns) % every_ns < blackout_ns {
-                report.blackout_drops += 1;
-                writeln!(self.log, "B,{t_ns},{length}")?;
-                continue;
-            }
-            let wire = &buffer[..length];
-            let hash = fnv1a(wire);
-            let my_index = self.gate.my_index.load(Ordering::Relaxed);
-            let decode_start = Instant::now();
-            // Draft kinds first; anything else goes to the reference codec.
-            match cot_draft::decode(wire) {
-                Ok(draft) => {
-                    let decode_ns = decode_start.elapsed().as_nanos();
-                    let own = match &draft {
-                        Draft::Authority(m) => {
-                            Some(m.sender) == u32::from_str_radix(&self.uid, 16).ok()
-                        }
-                        Draft::Join(m) => m.candidate == self.uid,
-                        Draft::CatchupRequest(m) => m.requester == self.uid,
-                        Draft::Record(m) => m.leader == self.uid,
-                        Draft::Barrier(m) => m.sender == self.uid,
-                        Draft::Delete(m) => m.deleter == my_index && my_index >= 0,
-                    };
-                    if own {
-                        report.own_dropped += 1;
-                        continue;
-                    }
-                    report.frames += 1;
-                    let (sender, sequence) = draft_sequence(&draft);
-                    writeln!(
-                        self.log,
-                        "R,{t_ns},{sender},{sender},{},{sequence},{length},{decode_ns},1,{hash:016x},1",
-                        draft.kind_code()
-                    )?;
-                    let _ = self.actions.send(Action::Draft {
-                        draft,
-                        wire: wire.to_vec(),
-                        t_ns,
-                    });
-                    continue;
-                }
-                Err(cot_draft::DecodeError::Malformed(_)) => {
-                    report.decode_failures += 1;
-                    let decode_ns = decode_start.elapsed().as_nanos();
-                    writeln!(
-                        self.log,
-                        "R,{t_ns},-1,-1,-1,0,{length},{decode_ns},0,{hash:016x},0"
-                    )?;
-                    continue;
-                }
-                Err(cot_draft::DecodeError::NotDraft) => {}
-            }
-            let decoded = self.codec.decode(wire);
-            let decode_ns = decode_start.elapsed().as_nanos();
-            let message = match decoded {
-                Ok(message) => message,
-                Err(_) => {
-                    report.decode_failures += 1;
-                    writeln!(
-                        self.log,
-                        "R,{t_ns},-1,-1,-1,0,{length},{decode_ns},0,{hash:016x},0"
-                    )?;
-                    continue;
-                }
-            };
-            if message.sender == my_index && my_index >= 0 {
-                report.own_dropped += 1; // our own frames, heard only with multicast loopback on
-                continue;
-            }
-            report.frames += 1;
-            let present = self.gate.present.load(Ordering::Relaxed);
-            let roster = self.gate.roster.load(Ordering::Relaxed);
-            let marker = is_marker(&message);
-            // A relayed marker keeps its creator as sender, who may have left (R18).
-            let disposition = if my_index < 0 {
-                2
-            } else if Gate::bit(present, message.sender)
-                || (marker && Gate::bit(roster, message.sender))
-            {
-                1
-            } else {
-                3
-            };
-            let sequence = sequence_of(&message);
-            writeln!(
-                self.log,
-                "R,{t_ns},{},{},{},{sequence},{length},{decode_ns},1,{hash:016x},{disposition}",
-                message.sender, message.owner, message.kind as i32
-            )?;
-            match disposition {
-                2 => {
-                    report.before_admission += 1;
-                    continue;
-                }
-                3 => {
-                    report.not_member += 1;
-                    continue;
-                }
-                _ => {}
-            }
-            let owner = message.owner;
-            if owner < 0 || owner as usize >= self.participants {
-                continue;
-            }
-            match message.kind {
-                MessageKind::Event => {
-                    received[owner as usize].insert(message.sequence);
-                    if marker {
-                        let _ = self.actions.send(Action::Marker {
-                            item: ItemId {
-                                owner,
-                                sequence: message.sequence,
-                            },
-                            wire: wire.to_vec(),
-                        });
-                    }
-                }
-                MessageKind::State if message.stale_us < message.time_us => {
-                    let _ = self.actions.send(Action::DropTrack {
-                        sender: message.sender,
-                        t_ns,
-                    });
-                }
-                MessageKind::Control => {
-                    let _ = self.actions.send(Action::Summary {
-                        sender: message.sender,
-                        epoch: message.membership_epoch.max(0) as u32,
-                    });
-                    // The summary names the owner's newest event whose copies have all gone out;
-                    // anything at or below it that has not arrived is lost, so ask for it.
-                    let highest = message.highest_sequence;
-                    let have = &received[owner as usize];
-                    let missing: Vec<i64> = ((highest - 512).max(1)..=highest)
-                        .filter(|sequence| !have.contains(sequence))
-                        .take(MAX_REPAIR_LIST)
-                        .collect();
-                    if !missing.is_empty() {
-                        let _ = self.actions.send(Action::RequestRepair { owner, missing });
-                    }
-                }
-                MessageKind::RepairRequest if message.request_owner == my_index => {
-                    let _ = self.actions.send(Action::Resend {
-                        sequences: message.missing.clone(),
-                    });
-                }
-                _ => {}
-            }
-        }
-        self.log.flush()?;
-        Ok(report)
-    }
-}
-
-struct Sender {
-    socket: UdpSocket,
-    group: SocketAddr,
-    /// The cell's group, and whether the next frame goes there and not to the session group.
-    cell_group: Option<SocketAddr>,
-    to_cell: bool,
-    codec: CotCodec,
-    ledger: Ledger,
-    overhead_bytes: u64,
-    log: BufWriter<File>,
-    sent: HashMap<&'static str, u64>,
-    deferred: HashMap<&'static str, u64>,
-    send_failures: u64,
-}
-
-impl Sender {
-    fn bits(&self, wire: &[u8]) -> u64 {
-        (wire.len() as u64 + self.overhead_bytes) * 8
-    }
-
-    /// Admits, charges and sends one frame; false if the ledger refused it.
-    #[allow(clippy::too_many_arguments)]
-    fn send(
-        &mut self,
-        t_ns: u64,
-        class: Class,
-        kind: i32,
-        sequence: i64,
-        copy: u32,
-        wire: &[u8],
-        encode_ns: u128,
-    ) -> std::io::Result<bool> {
-        let bits = self.bits(wire);
-        if !self.ledger.admits(t_ns, bits, class) {
-            *self.deferred.entry(class.name()).or_default() += 1;
-            writeln!(self.log, "D,{t_ns},{},{kind},{sequence}", class.name())?;
-            return Ok(false);
-        }
-        self.ledger.charge(t_ns, bits, class);
-        let to = match self.cell_group {
-            Some(cell) if self.to_cell => cell,
-            _ => self.group,
-        };
-        if let Err(error) = self.socket.send_to(wire, to) {
-            self.send_failures += 1;
-            writeln!(self.log, "F,{t_ns},{error}")?;
-        }
-        *self.sent.entry(class.name()).or_default() += 1;
-        writeln!(
-            self.log,
-            "S,{t_ns},{},{kind},{sequence},{copy},{},{encode_ns},{:016x}",
-            class.name(),
-            wire.len(),
-            fnv1a(wire)
-        )?;
-        Ok(true)
-    }
-
-    fn encode(&self, message: &CotMessage) -> (Vec<u8>, u128) {
-        let start = Instant::now();
-        let wire = self.codec.encode(message);
-        (wire, start.elapsed().as_nanos())
-    }
-}
-
-/// One copy of an urgent frame waiting for its send opportunity.
-struct Copy {
-    due_tick: u64,
-    wire: Arc<Vec<u8>>,
-    kind: i32,
-    sequence: i64,
-    copy: u32,
-    /// The last copy of one of this device's events: its sequence then counts as fully sent.
-    completes_event: bool,
-}
-
-fn queue_urgent(
-    queue: &mut VecDeque<Copy>,
-    tick: u64,
-    copies: u32,
-    wire: Arc<Vec<u8>>,
-    kind: i32,
-    sequence: i64,
-    event: bool,
-) {
-    for copy in 0..copies {
-        queue.push_back(Copy {
-            due_tick: tick + u64::from(copy),
-            wire: wire.clone(),
-            kind,
-            sequence,
-            copy,
-            completes_event: event && copy + 1 == copies,
-        });
-    }
-}
-
 /// CPU time this process has used, all threads, from the kernel's scheduler statistics.
 fn cpu_ns() -> Option<u64> {
     let mut total = 0u64;
@@ -838,6 +344,178 @@ fn cpu_ns() -> Option<u64> {
         total += stat.split_whitespace().next()?.parse::<u64>().ok()?;
     }
     Some(total)
+}
+
+/// What the receive thread hands the send loop.
+enum Heard {
+    Frame {
+        wire: Vec<u8>,
+        t_ns: u64,
+    },
+    /// A datagram dropped by the emulated blackout.
+    Blackout {
+        bytes: usize,
+        t_ns: u64,
+    },
+}
+
+/// The receive thread: stamps each datagram with its arrival time and passes it on, less
+/// those an emulated blackout drops (`blackout`: its length, its period, the warm-up).
+fn receive(
+    socket: UdpSocket,
+    start: Instant,
+    blackout: (u64, u64, u64),
+    stop: Arc<AtomicBool>,
+    heard: mpsc::Sender<Heard>,
+) -> std::io::Result<()> {
+    let (blackout_ns, every_ns, warmup_ns) = blackout;
+    let mut buffer = vec![0u8; 2048];
+    while !stop.load(Ordering::Relaxed) {
+        let bytes = match socket.recv_from(&mut buffer) {
+            Ok((bytes, _)) => bytes,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue
+            }
+            Err(error) => return Err(error),
+        };
+        let t_ns = start.elapsed().as_nanos() as u64;
+        let dark =
+            blackout_ns > 0 && t_ns >= warmup_ns && (t_ns - warmup_ns) % every_ns < blackout_ns;
+        let _ = heard.send(match dark {
+            true => Heard::Blackout { bytes, t_ns },
+            false => Heard::Frame {
+                wire: buffer[..bytes].to_vec(),
+                t_ns,
+            },
+        });
+    }
+    Ok(())
+}
+
+/// The socket and the two logs: everything the transport's trace turns into.
+struct Wire {
+    socket: UdpSocket,
+    group: SocketAddr,
+    cell_group: Option<SocketAddr>,
+    tx: BufWriter<File>,
+    rx: BufWriter<File>,
+    send_failures: u64,
+}
+
+impl Wire {
+    /// Sends what the transport sent and logs everything it did, in order.
+    fn put(&mut self, transport: &mut Transport) -> std::io::Result<()> {
+        for record in transport.take_trace() {
+            match record {
+                Trace::Sent {
+                    t_ns,
+                    class,
+                    kind,
+                    sequence,
+                    copy,
+                    wire,
+                    encode_ns,
+                    to_cell,
+                } => {
+                    let to = match self.cell_group {
+                        Some(cell) if to_cell => cell,
+                        _ => self.group,
+                    };
+                    if let Err(error) = self.socket.send_to(&wire, to) {
+                        self.send_failures += 1;
+                        writeln!(self.tx, "F,{t_ns},{error}")?;
+                    }
+                    writeln!(
+                        self.tx,
+                        "S,{t_ns},{},{kind},{sequence},{copy},{},{encode_ns},{:016x}",
+                        class.name(),
+                        wire.len(),
+                        fnv1a(&wire)
+                    )?;
+                }
+                Trace::Deferred {
+                    t_ns,
+                    class,
+                    kind,
+                    sequence,
+                } => writeln!(self.tx, "D,{t_ns},{},{kind},{sequence}", class.name())?,
+                Trace::Input {
+                    onset_ns,
+                    sequence,
+                    encode_ns,
+                } => writeln!(self.tx, "E,{onset_ns},{sequence},{encode_ns}")?,
+                Trace::Note {
+                    t_ns,
+                    what,
+                    a,
+                    b,
+                    c,
+                } => writeln!(self.tx, "L,{t_ns},{what},{a},{b},{c}")?,
+                Trace::Received {
+                    t_ns,
+                    sender,
+                    owner,
+                    kind,
+                    sequence,
+                    bytes,
+                    decode_ns,
+                    hash,
+                    disposition,
+                } => writeln!(
+                    self.rx,
+                    "R,{t_ns},{sender},{owner},{kind},{sequence},{bytes},{decode_ns},{},{hash:016x},{disposition}",
+                    u8::from(disposition != 0)
+                )?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The avatar the harness moves: a slow circle, offset by the roster index.
+fn avatar(t_ns: u64, index: i32) -> Avatar {
+    let phase = t_ns as f64 * 1e-9;
+    Avatar {
+        pose: Pose([
+            10.0 + 2.0 * phase.sin() + f64::from(index),
+            -7.6543 + phase.cos(),
+            1.6123,
+            0.965_925_8,
+            0.012_345_7,
+            -0.003_456_7,
+            0.258_819_0,
+        ]),
+        velocity: [2.0 * phase.cos(), -phase.sin(), 0.012],
+        fix: Fix {
+            position: Position {
+                lat: 35.012_276_6,
+                lon: -116.456_653_5,
+                hae: 713.9,
+            },
+            ce: 1.5,
+            le: 2.0,
+        },
+    }
+}
+
+/// Where the harness's inputs and markers land.
+fn placement(index: i32) -> (Pose, Fix) {
+    let pose = Pose([0.0, 0.0, 0.0, 0.923_879_5, 0.0, 0.0, 0.382_683_4]);
+    let fix = Fix {
+        position: Position {
+            lat: 35.012_481_1 + 1e-6 * f64::from(index),
+            lon: -116.456_610_2,
+            hae: 713.3,
+        },
+        ce: 1.5,
+        le: 2.0,
+    };
+    (pose, fix)
 }
 
 pub fn run(args: &Args) -> Result<(), String> {
@@ -850,15 +528,18 @@ pub fn run(args: &Args) -> Result<(), String> {
             .map(|file| BufWriter::with_capacity(1 << 20, file))
             .map_err(|e| format!("{}: {e}", path.display()))
     };
-    let tx_log = open_log(format!("tx_{log_id}.csv"))?;
-    let rx_log = open_log(format!("rx_{log_id}.csv"))?;
-
     let socket = open_socket(&config)?;
     let receive_socket = socket
         .try_clone()
         .map_err(|e| format!("socket clone: {e}"))?;
-    let participants = config.participants();
-    let codec = CotCodec::new(WireForm::TakLean, participants, config.session_seed);
+    let mut wire = Wire {
+        socket,
+        group: SocketAddr::V4(config.group),
+        cell_group: cell_group(&config).map(SocketAddr::V4),
+        tx: open_log(format!("tx_{log_id}.csv"))?,
+        rx: open_log(format!("rx_{log_id}.csv"))?,
+        send_failures: 0,
+    };
     let start = Instant::now();
     let utc_base_us = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -877,8 +558,8 @@ pub fn run(args: &Args) -> Result<(), String> {
         Mode::Session(s) => (Some(s.join_at_ns), s.leave_at_ns, s.rejoin_at_ns, None),
         Mode::Fixed { .. } => (None, None, None, None),
     };
-    let mut indications: std::collections::BTreeMap<&'static str, u64> = Default::default();
-    let mut session = match &config.mode {
+    let mut indications: BTreeMap<&'static str, u64> = Default::default();
+    let session = match &config.mode {
         Mode::Fixed { .. } => None,
         Mode::Session(s) => {
             let cfg = SessionConfig {
@@ -899,9 +580,9 @@ pub fn run(args: &Args) -> Result<(), String> {
             })
         }
     };
-    let (fixed_id, uid) = match &config.mode {
-        Mode::Fixed { id, .. } => (*id, String::new()),
-        Mode::Session(s) => (-1, s.uid.clone()),
+    let (fixed_index, uid) = match &config.mode {
+        Mode::Fixed { id, .. } => (Some(*id), String::new()),
+        Mode::Session(s) => (None, s.uid.clone()),
     };
     println!(
         "{}",
@@ -925,98 +606,56 @@ pub fn run(args: &Args) -> Result<(), String> {
         })
     );
 
-    let gate = Arc::new(Gate {
-        my_index: AtomicI32::new(fixed_id),
-        present: AtomicU64::new(if session.is_some() {
-            0
-        } else {
-            u64::MAX >> (64 - participants.min(64))
-        }),
-        roster: AtomicU64::new(if session.is_some() {
-            0
-        } else {
-            u64::MAX >> (64 - participants.min(64))
-        }),
-    });
     let stop = Arc::new(AtomicBool::new(false));
-    let (action_tx, action_rx) = mpsc::channel();
-    let receiver = Receiver {
-        socket: receive_socket,
-        codec: codec.clone(),
-        uid: uid.clone(),
-        participants,
-        start,
-        blackout: (
-            config.blackout_ns,
-            config.blackout_every_ns.max(1),
-            config.warmup_ns,
-        ),
-        stop: stop.clone(),
-        gate: gate.clone(),
-        actions: action_tx,
-        log: rx_log,
+    let (heard_tx, heard_rx) = mpsc::channel();
+    let blackout = (
+        config.blackout_ns,
+        config.blackout_every_ns.max(1),
+        config.warmup_ns,
+    );
+    let receiver = {
+        let stop = stop.clone();
+        std::thread::spawn(move || receive(receive_socket, start, blackout, stop, heard_tx))
     };
-    let receiver = std::thread::spawn(move || receiver.run());
-
-    let mut builder = Builder {
-        id: fixed_id.max(0),
-        n: participants as i32,
-        epoch: 1,
-        utc_base_us,
-    };
-    let mut sender = Sender {
-        socket,
-        group: SocketAddr::V4(config.group),
-        cell_group: cell_group(&config).map(SocketAddr::V4),
-        to_cell: false,
-        codec,
-        ledger: Ledger::new(
-            config.limit_bits,
-            config.urgent_reserve_bits,
-            config.repair_share_bits,
-        ),
-        overhead_bytes: config.overhead_bytes,
-        log: tx_log,
-        sent: HashMap::new(),
-        deferred: HashMap::new(),
-        send_failures: 0,
-    };
+    let mut transport = Transport::new(
+        TransportConfig {
+            participants: config.participants(),
+            session_seed: config.session_seed,
+            fixed_index,
+            uid: uid.clone(),
+            utc_base_us,
+            state_hz: config.state_hz,
+            summary_hz: config.summary_hz,
+            session_hz: config.session_hz,
+            cells: config.cells > 0,
+            copies: config.copies,
+            calibration_period_ns: config.calibration_period_ns,
+            limit_bits: config.limit_bits,
+            urgent_reserve_bits: config.urgent_reserve_bits,
+            repair_share_bits: config.repair_share_bits,
+            overhead_bytes: config.overhead_bytes,
+            max_events_per_s: config.max_events_per_s,
+        },
+        session,
+    );
     let io = |error: std::io::Error| format!("log: {error}");
 
     let seed =
         config.seed ^ (u64::from(fnv1a(uid.as_bytes()) as u32) << 32) ^ (log_id as u64) ^ 0x5EED;
     let mut rng = Rng(seed);
     let mut choice_rng = Rng(seed ^ 0xC401CE);
-    let state_period = 1e9 / config.state_hz;
-    let summary_period = 1e9 / config.summary_hz;
-    let session_period = 1e9 / config.session_hz;
     let mut next_event_ns = config.warmup_ns + rng.exponential_ns(config.input_hz);
     let mut next_marker_ns = config.warmup_ns + rng.exponential_ns(config.marker_hz);
     let mut next_delete_ns = config.warmup_ns + rng.exponential_ns(config.delete_hz);
-    let mut next_state_ns = 0f64;
-    let mut next_session_ns = 0f64;
-    let mut next_summary_ns = 0f64;
-    let mut next_calibration_ns = config.calibration_period_ns / 2;
-    let mut event_sequence: i64 = 0;
-    let mut state_sequence: i64 = 0;
-    let mut highest_complete: i64 = 0;
-    let mut recent_onsets: VecDeque<u64> = VecDeque::new();
-    let mut events: HashMap<i64, Arc<Vec<u8>>> = HashMap::new();
-    let mut copies: VecDeque<Copy> = VecDeque::new();
-    let mut repair_requests: VecDeque<CotMessage> = VecDeque::new();
-    let mut resends: VecDeque<i64> = VecDeque::new();
-    let mut last_resend: HashMap<i64, u64> = HashMap::new();
-    let mut events_created = 0u64;
     let mut inputs_delayed = 0u64;
     let mut input_waiting = false;
     let mut inputs_skipped = 0u64;
-    let mut l5_out: Vec<Outgoing> = Vec::new();
-    let mut last_index: Option<i32> = None;
-    let mut was_leaving = false;
+    let mut blackout_drops = 0u64;
+    // The roster index the avatar and the placements carry: the newest one held.
+    let mut index = fixed_index.unwrap_or(0);
 
-    let mut tick: u64 = 0;
     loop {
-        let tick_ns = seconds_ns(tick as f64 / config.opportunity_hz);
+        let tick_ns = seconds_ns(transport.ticks() as f64 / config.opportunity_hz);
         let elapsed = start.elapsed().as_nanos() as u64;
         if tick_ns > elapsed {
             std::thread::sleep(Duration::from_nanos(tick_ns - elapsed));
@@ -1026,305 +665,115 @@ pub fn run(args: &Args) -> Result<(), String> {
             break;
         }
 
-        // What the receiver heard.
-        while let Ok(action) = action_rx.try_recv() {
-            match action {
-                Action::Draft { draft, wire, t_ns } => {
-                    if let Some(s) = session.as_mut() {
-                        s.on_draft(draft, &wire, t_ns, &mut l5_out);
-                    }
-                }
-                Action::Marker { item, wire } => {
-                    if let Some(s) = session.as_mut() {
-                        s.on_marker(item, &wire);
-                    }
-                }
-                Action::Summary {
-                    sender: from,
-                    epoch,
-                } => {
-                    if let Some(s) = session.as_mut() {
-                        s.on_summary(from, epoch);
-                    }
-                }
-                Action::DropTrack { sender: from, t_ns } => {
-                    if let Some(s) = session.as_mut() {
-                        s.on_drop_track(from, t_ns, &mut l5_out);
-                    }
-                }
-                Action::RequestRepair { owner, missing } => {
-                    if repair_requests
-                        .iter()
-                        .all(|queued| queued.request_owner != owner)
-                    {
-                        repair_requests.push_back(builder.repair_request(owner, missing, now));
-                    }
-                }
-                Action::Resend { sequences } => {
-                    for sequence in sequences {
-                        let recent = last_resend
-                            .get(&sequence)
-                            .is_some_and(|&t| now < t + RESEND_HOLDOFF_NS);
-                        if events.contains_key(&sequence) && !recent && !resends.contains(&sequence)
-                        {
-                            resends.push_back(sequence);
-                        }
-                    }
+        // What was heard since the last opportunity.
+        while let Ok(heard) = heard_rx.try_recv() {
+            match heard {
+                Heard::Frame { wire, t_ns } => transport.heard(&wire, t_ns),
+                Heard::Blackout { bytes, t_ns } => {
+                    blackout_drops += 1;
+                    writeln!(wire.rx, "B,{t_ns},{bytes}").map_err(io)?;
                 }
             }
+        }
+        wire.put(&mut transport).map_err(io)?;
+
+        // The calls a person would make, on schedule; the harness plays the leader too and
+        // admits every candidate that asks.
+        let calls = transport.session_call(|s, out| -> Result<Vec<Refusal>, String> {
+            if close_at.is_some_and(|at| now >= at) && s.is_leader() && !s.authority_pending() {
+                close_at = None;
+                s.close_session(now, out)
+                    .map_err(|refusal| format!("close_session refused: {refusal}"))?;
+            }
+            if join_at.is_some_and(|at| now >= at) {
+                join_at = None;
+                s.request_join(now)
+                    .map_err(|refusal| format!("request_join refused: {refusal}"))?;
+            }
+            // A leave waits until this device is a member, as a person would.
+            if leave_at.is_some_and(|at| now >= at) && s.leave_session().is_ok() {
+                leave_at = None;
+            }
+            if rejoin_at.is_some_and(|at| now >= at) && s.leaving_now() {
+                rejoin_at = None;
+                s.request_join(now)
+                    .map_err(|refusal| format!("request_join refused: {refusal}"))?;
+            }
+            let mut refused = Vec::new();
+            for indication in s.take_indications() {
+                *indications.entry(indication.name()).or_default() += 1;
+                if let Indication::JoinRequest { candidate } = indication {
+                    refused.extend(s.admit_join(candidate, None, now, out).err());
+                }
+            }
+            Ok(refused)
+        });
+        for refusal in calls.transpose()?.unwrap_or_default() {
+            writeln!(wire.tx, "L,{now},admit_refused,{},0,0", refusal as i32).map_err(io)?;
         }
 
-        // L5: advance the session and publish membership to the receiver.
-        let ready = match session.as_mut() {
-            None => true,
-            Some(s) => {
-                if close_at.is_some_and(|at| now >= at) && s.is_leader() && !s.authority_pending() {
-                    close_at = None;
-                    s.close_session(now, &mut l5_out)
-                        .map_err(|refusal| format!("close_session refused: {refusal}"))?;
-                }
-                if join_at.is_some_and(|at| now >= at) {
-                    join_at = None;
-                    s.request_join(now)
-                        .map_err(|refusal| format!("request_join refused: {refusal}"))?;
-                }
-                // A leave waits until this device is a member, as a person would.
-                if leave_at.is_some_and(|at| now >= at) && s.leave_session().is_ok() {
-                    leave_at = None;
-                }
-                if rejoin_at.is_some_and(|at| now >= at) && s.leaving_now() {
-                    rejoin_at = None;
-                    s.request_join(now)
-                        .map_err(|refusal| format!("request_join refused: {refusal}"))?;
-                }
-                // The harness plays the leader too: it admits every candidate that asks.
-                for indication in s.take_indications() {
-                    *indications.entry(indication.name()).or_default() += 1;
-                    if let Indication::JoinRequest { candidate } = indication {
-                        if let Err(refusal) = s.admit_join(candidate, None, now, &mut l5_out) {
-                            writeln!(sender.log, "L,{now},admit_refused,{},0,0", refusal as i32)
-                                .map_err(io)?;
-                        }
-                    }
-                }
-                s.tick(now, &mut l5_out);
-                let leaving = s.leaving_now();
-                if leaving && !was_leaving {
-                    // HICD leave_session: this member's own track goes out with stale before start.
-                    if let Some(index) = last_index {
-                        builder.id = index;
-                        state_sequence += 1;
-                        let (wire, _) = sender.encode(&builder.drop_track(state_sequence, now));
-                        queue_urgent(
-                            &mut copies,
-                            tick,
-                            config.copies,
-                            Arc::new(wire),
-                            MessageKind::State as i32,
-                            state_sequence,
-                            false,
-                        );
-                    }
-                }
-                was_leaving = leaving;
-                last_index = s.index().or(if leaving { last_index } else { None });
-                gate.my_index
-                    .store(s.index().unwrap_or(-1), Ordering::Relaxed);
-                gate.present.store(s.present_mask(), Ordering::Relaxed);
-                gate.roster.store(s.roster_mask(), Ordering::Relaxed);
-                if let Some(index) = s.index() {
-                    builder.id = index;
-                }
-                builder.epoch = s.epoch() as i32;
-                for note in s.take_notes() {
-                    writeln!(
-                        sender.log,
-                        "L,{now},{},{},{},{}",
-                        note.what, note.a, note.b, note.c
-                    )
-                    .map_err(io)?;
-                }
-                s.ready()
-            }
-        };
-
-        // L5 frames: urgent ones on three opportunities, the rest once (they retry on their own).
-        for frame in l5_out.drain(..) {
-            if frame.class == Class::Urgent {
-                queue_urgent(
-                    &mut copies,
-                    tick,
-                    config.copies,
-                    frame.wire,
-                    frame.kind,
-                    frame.sequence,
-                    false,
-                );
-            } else {
-                sender
-                    .send(
-                        now,
-                        frame.class,
-                        frame.kind,
-                        frame.sequence,
-                        0,
-                        &frame.wire,
-                        0,
-                    )
-                    .map_err(io)?;
-            }
-        }
-        if let Some(s) = session.as_mut() {
-            while let Some(frame) = s.lane_next(now) {
-                let bits = sender.bits(&frame.wire);
-                if frame.class == Class::Urgent {
-                    queue_urgent(
-                        &mut copies,
-                        tick,
-                        config.copies,
-                        frame.wire,
-                        frame.kind,
-                        frame.sequence,
-                        false,
-                    );
-                } else if !sender
-                    .send(
-                        now,
-                        frame.class,
-                        frame.kind,
-                        frame.sequence,
-                        0,
-                        &frame.wire,
-                        0,
-                    )
-                    .map_err(io)?
-                {
-                    break;
-                }
-                s.lane_sent(now, bits);
-            }
-        }
+        let ready = transport.begin(now);
+        wire.put(&mut transport).map_err(io)?;
+        index = transport.index().unwrap_or(index);
+        transport.set_avatar(avatar(now, index));
+        let (pose, fix) = placement(index);
 
         if ready {
-            // Inputs: a Poisson stream, held to the urgent reserve's events per rolling second.
+            // Inputs: a Poisson stream. Each happened at its arrival time, between
+            // opportunities, and waits for this one; that wait counts against its deadline.
+            // One the urgent reserve has no room for waits its turn.
             while next_event_ns <= now {
-                while recent_onsets
-                    .front()
-                    .is_some_and(|&t| t + 1_000_000_000 <= now)
-                {
-                    recent_onsets.pop_front();
-                }
-                if recent_onsets.len() >= config.max_events_per_s {
-                    // The urgent reserve holds 7 events a second; this input waits its turn.
-                    if !input_waiting {
-                        inputs_delayed += 1;
-                        input_waiting = true;
-                    }
+                if transport.send_input(next_event_ns, now, pose, fix).is_err() {
+                    inputs_delayed += u64::from(!input_waiting);
+                    input_waiting = true;
                     break;
                 }
                 input_waiting = false;
-                // The input happened at its arrival time, between opportunities; it waits for
-                // this one, and that wait counts against its deadline as it does in the simulator.
-                let onset = next_event_ns;
-                event_sequence += 1;
-                events_created += 1;
-                recent_onsets.push_back(now);
-                let message = builder.event(event_sequence, onset, now, event_sequence);
-                let (wire, encode_ns) = sender.encode(&message);
-                writeln!(sender.log, "E,{onset},{event_sequence},{encode_ns}").map_err(io)?;
-                let wire = Arc::new(wire);
-                events.insert(event_sequence, wire.clone());
-                queue_urgent(
-                    &mut copies,
-                    tick,
-                    config.copies,
-                    wire,
-                    MessageKind::Event as i32,
-                    event_sequence,
-                    true,
-                );
                 next_event_ns += rng.exponential_ns(config.input_hz);
             }
-            // Markers (L7, retained) and deletes, when a session holds them.
-            if let Some(s) = session.as_mut() {
-                while next_marker_ns <= now {
-                    let onset = next_marker_ns;
-                    next_marker_ns += rng.exponential_ns(config.marker_hz);
-                    // A locked control cannot be pressed; only the cap is a refusal a person sees.
-                    let may_place = s.may_place();
-                    if may_place == Err(Refusal::NotReady) {
-                        continue;
-                    }
-                    if may_place.is_err() {
+            // Markers and deletes, when a session holds them.
+            while transport.session().is_some() && next_marker_ns <= now {
+                let onset = next_marker_ns;
+                next_marker_ns += rng.exponential_ns(config.marker_hz);
+                let placed = transport.place_marker(onset, now, pose, fix);
+                wire.put(&mut transport).map_err(io)?;
+                let Some(s) = transport.session_mut() else {
+                    break;
+                };
+                let held = s.retained_count();
+                match placed {
+                    // A locked control cannot be pressed; only the cap is a refusal a
+                    // person sees.
+                    Err(Refusal::NotReady) => {}
+                    Err(_) => {
                         s.refused_marker();
-                        writeln!(
-                            sender.log,
-                            "L,{now},marker_refused,{},0,0",
-                            s.retained_count()
-                        )
-                        .map_err(io)?;
-                        continue;
+                        writeln!(wire.tx, "L,{now},marker_refused,{held},0,0").map_err(io)?;
                     }
-                    event_sequence += 1;
-                    let message = builder.event(
-                        event_sequence,
-                        onset,
-                        now,
-                        MARKER_LOCAL_BASE + event_sequence,
-                    );
-                    let (wire, encode_ns) = sender.encode(&message);
-                    writeln!(sender.log, "E,{onset},{event_sequence},{encode_ns}").map_err(io)?;
-                    let item = ItemId {
-                        owner: builder.id,
-                        sequence: event_sequence,
-                    };
-                    s.placed(item, &wire);
+                    Ok(item) => writeln!(
+                        wire.tx,
+                        "L,{now},marker_placed,{},{},{held}",
+                        item.owner, item.sequence
+                    )
+                    .map_err(io)?,
+                }
+            }
+            while transport.session().is_some() && next_delete_ns <= now {
+                next_delete_ns += rng.exponential_ns(config.delete_hz);
+                let live = transport
+                    .session()
+                    .map_or_else(Vec::new, |s| s.live_markers());
+                if live.is_empty() {
+                    continue;
+                }
+                let target = live[(choice_rng.next() % live.len() as u64) as usize];
+                if transport.delete_marker(target, now).is_ok() {
+                    let held = transport.session().map_or(0, |s| s.retained_count());
                     writeln!(
-                        sender.log,
-                        "L,{now},marker_placed,{},{},{}",
-                        item.owner,
-                        item.sequence,
-                        s.retained_count()
+                        wire.tx,
+                        "L,{now},delete_sent,{},{},{held}",
+                        target.owner, target.sequence
                     )
                     .map_err(io)?;
-                    let wire = Arc::new(wire);
-                    events.insert(event_sequence, wire.clone());
-                    queue_urgent(
-                        &mut copies,
-                        tick,
-                        config.copies,
-                        wire,
-                        MessageKind::Event as i32,
-                        event_sequence,
-                        true,
-                    );
-                }
-                while next_delete_ns <= now {
-                    next_delete_ns += rng.exponential_ns(config.delete_hz);
-                    let live = s.live_markers();
-                    if live.is_empty() {
-                        continue;
-                    }
-                    let target = live[(choice_rng.next() % live.len() as u64) as usize];
-                    if let Ok(frame) = s.delete_marker(target, now) {
-                        writeln!(
-                            sender.log,
-                            "L,{now},delete_sent,{},{},{}",
-                            target.owner,
-                            target.sequence,
-                            s.retained_count()
-                        )
-                        .map_err(io)?;
-                        queue_urgent(
-                            &mut copies,
-                            tick,
-                            config.copies,
-                            frame.wire,
-                            frame.kind,
-                            frame.sequence,
-                            false,
-                        );
-                    }
                 }
             }
         } else {
@@ -1341,209 +790,57 @@ pub fn run(args: &Args) -> Result<(), String> {
             }
         }
 
-        // Urgent copies due by this opportunity, oldest first; a refused copy waits a tick.
-        let mut waiting = VecDeque::new();
-        while let Some(copy) = copies.pop_front() {
-            if copy.due_tick > tick {
-                waiting.push_back(copy);
-                continue;
-            }
-            if sender
-                .send(
-                    now,
-                    Class::Urgent,
-                    copy.kind,
-                    copy.sequence,
-                    copy.copy,
-                    &copy.wire,
-                    0,
-                )
-                .map_err(io)?
-            {
-                if copy.completes_event {
-                    highest_complete = highest_complete.max(copy.sequence);
-                }
-            } else {
-                waiting.push_back(copy);
-            }
-        }
-        copies = waiting;
-
-        if ready {
-            // Network summary.
-            if now as f64 >= next_summary_ns {
-                let message = builder.summary(
-                    highest_complete,
-                    (builder.id + 1) % builder.n,
-                    highest_complete,
-                    now,
-                );
-                let (wire, encode_ns) = sender.encode(&message);
-                if sender
-                    .send(
-                        now,
-                        Class::Control,
-                        MessageKind::Control as i32,
-                        highest_complete,
-                        0,
-                        &wire,
-                        encode_ns,
-                    )
-                    .map_err(io)?
-                {
-                    next_summary_ns += summary_period;
-                    if (now as f64) > next_summary_ns + summary_period {
-                        next_summary_ns = now as f64 + summary_period;
-                    }
-                }
-            }
-            // Calibration, now and then.
-            if now >= next_calibration_ns {
-                let message = builder.calibration(now);
-                let (wire, encode_ns) = sender.encode(&message);
-                if sender
-                    .send(
-                        now,
-                        Class::Control,
-                        MessageKind::Calibration as i32,
-                        message.sample_us,
-                        0,
-                        &wire,
-                        encode_ns,
-                    )
-                    .map_err(io)?
-                {
-                    next_calibration_ns += config.calibration_period_ns;
-                }
-            }
-            // Avatar state; a refused state is dropped, since the next one replaces it.
-            if now as f64 >= next_state_ns {
-                state_sequence += 1;
-                let message = builder.state(state_sequence, now);
-                let (wire, encode_ns) = sender.encode(&message);
-                sender.to_cell = true; // with cells, the fast stream stays inside the cell
-                let sent = sender.send(
-                    now,
-                    Class::State,
-                    MessageKind::State as i32,
-                    state_sequence,
-                    0,
-                    &wire,
-                    encode_ns,
-                );
-                sender.to_cell = false;
-                sent.map_err(io)?;
-                next_state_ns += state_period;
-                if (now as f64) > next_state_ns + state_period {
-                    next_state_ns = now as f64 + state_period; // never burst to catch up
-                }
-            }
-            // The session tier: with cells, a fresh state to every participant at the slower rate.
-            if config.cells > 0 && now as f64 >= next_session_ns {
-                state_sequence += 1;
-                let message = builder.state(state_sequence, now);
-                let (wire, encode_ns) = sender.encode(&message);
-                sender
-                    .send(
-                        now,
-                        Class::State,
-                        MessageKind::State as i32,
-                        state_sequence,
-                        1,
-                        &wire,
-                        encode_ns,
-                    )
-                    .map_err(io)?;
-                next_session_ns += session_period;
-                if (now as f64) > next_session_ns + session_period {
-                    next_session_ns = now as f64 + session_period;
-                }
-            }
-            // Repair: requests for what others lost, resends of what we own.
-            while let Some(request) = repair_requests.front() {
-                let (wire, encode_ns) = sender.encode(request);
-                let owner = i64::from(request.request_owner);
-                if !sender
-                    .send(
-                        now,
-                        Class::Control,
-                        MessageKind::RepairRequest as i32,
-                        owner,
-                        0,
-                        &wire,
-                        encode_ns,
-                    )
-                    .map_err(io)?
-                {
-                    break;
-                }
-                repair_requests.pop_front();
-            }
-            while let Some(&sequence) = resends.front() {
-                let wire = events[&sequence].clone();
-                if !sender
-                    .send(
-                        now,
-                        Class::Repair,
-                        MessageKind::Event as i32,
-                        sequence,
-                        99,
-                        &wire,
-                        0,
-                    )
-                    .map_err(io)?
-                {
-                    break;
-                }
-                last_resend.insert(sequence, now);
-                resends.pop_front();
-            }
-        } else {
-            repair_requests.clear();
-            resends.clear();
-        }
-
-        tick += 1;
+        transport.finish(now);
+        wire.put(&mut transport).map_err(io)?;
     }
 
     stop.store(true, Ordering::Relaxed);
-    if let Some(s) = session.as_mut() {
+    if let Some(s) = transport.session_mut() {
         for note in s.take_notes() {
             writeln!(
-                sender.log,
+                wire.tx,
                 "L,{},{},{},{},{}",
                 config.duration_ns, note.what, note.a, note.b, note.c
             )
             .map_err(io)?;
         }
     }
-    sender.log.flush().map_err(io)?;
-    let report = receiver
+    wire.tx.flush().map_err(io)?;
+    wire.rx.flush().map_err(io)?;
+    receiver
         .join()
         .map_err(|_| "receiver thread panicked".to_string())?
         .map_err(|e| format!("receiver: {e}"))?;
+    let stats = &transport.stats;
+    let by_class = |counts: &[u64; 4]| -> BTreeMap<&'static str, u64> {
+        [Class::Urgent, Class::State, Class::Control, Class::Repair]
+            .into_iter()
+            .filter(|class| counts[*class as usize] > 0)
+            .map(|class| (class.name(), counts[class as usize]))
+            .collect()
+    };
     println!(
         "{}",
         serde_json::json!({
             "what": "net_done",
             "log_id": log_id,
-            "index": session.as_ref().map_or(Some(fixed_id), |s| s.index()),
-            "ticks": tick,
-            "events_created": events_created,
+            "index": transport.index(),
+            "ticks": transport.ticks(),
+            "events_created": stats.events_created,
             "inputs_delayed": inputs_delayed,
             "inputs_skipped": inputs_skipped,
-            "sent": sender.sent,
-            "deferred": sender.deferred,
-            "send_failures": sender.send_failures,
-            "ledger_max_rolling_bits": sender.ledger.max_total,
-            "ledger_violations": sender.ledger.violations,
-            "frames_received": report.frames,
-            "decode_failures": report.decode_failures,
-            "blackout_drops": report.blackout_drops,
-            "own_frames_dropped": report.own_dropped,
-            "heard_before_admission": report.before_admission,
-            "from_non_members": report.not_member,
-            "session": session.as_ref().map(|s| s.summary()),
+            "sent": by_class(&stats.sent),
+            "deferred": by_class(&stats.deferred),
+            "send_failures": wire.send_failures,
+            "ledger_max_rolling_bits": transport.ledger().max_total,
+            "ledger_violations": transport.ledger().violations,
+            "frames_received": stats.frames_received,
+            "decode_failures": stats.decode_failures,
+            "blackout_drops": blackout_drops,
+            "own_frames_dropped": stats.own_dropped,
+            "heard_before_admission": stats.before_admission,
+            "from_non_members": stats.not_member,
+            "session": transport.session().map(|s| s.summary()),
             "indications": indications,
             "cpu_pct_of_one_core": cpu_ns().map(|ns| ns as f64 / config.duration_ns as f64 * 100.0),
         })

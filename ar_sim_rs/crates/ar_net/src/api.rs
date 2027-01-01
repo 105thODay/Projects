@@ -52,8 +52,14 @@ pub struct Position {
     pub hae: f64,
 }
 
-/// Players in a session (Decided 30 December 2026).
+/// Players in a session of the cell profile (Decided 30 December 2026).
 pub const MAX_PLAYERS: u32 = 64;
+/// The two profiles (Decided 1 January 2027; HICD 4.11). A single group keeps one leader
+/// for the session's life and holds this many players:
+pub const GROUP_PLAYERS: std::ops::RangeInclusive<u32> = 2..=8;
+/// The cell profile replaces its leader by vote (`Session::with_succession`) and needs its
+/// five voting seats filled, so it holds this many:
+pub const CELL_PLAYERS: std::ops::RangeInclusive<u32> = 5..=MAX_PLAYERS;
 /// Cells in a session (Decided 30 December 2026).
 pub const MAX_CELLS: u8 = 8;
 /// Members in a cell (configuration Decided; the limit itself Proposed, HICD D-21).
@@ -272,7 +278,8 @@ pub trait Calls {
     // Leader controls (HICD section 4).
 
     /// 4.1. Any device not in a session; it becomes leader at index 0 and the first member of
-    /// cell 0. `capacity` runs from 2 to `MAX_PLAYERS`. Built for one group; cell 0 not built.
+    /// cell 0. `capacity` lies in `GROUP_PLAYERS` or `CELL_PLAYERS`, by profile. Built for one
+    /// group; cell 0 not built. Not yet enforced: the session takes its capacity from its config.
     fn create_session(&mut self, end_time: UtcMicros, capacity: u32) -> Result<SessionId, Refusal>;
 
     /// 4.2. Proposed. Not built: a session starts in the match phase today.

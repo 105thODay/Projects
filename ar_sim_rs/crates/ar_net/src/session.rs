@@ -1,7 +1,9 @@
 //! L5, the session layer, per the Network Layer ICD (sections 8.6, 8.7, 9) and the HICD.
 //!
-//! The default session has a fixed writer. Session::with_succession starts from an
-//! agreed roster and confirms each session revision with three of five voters.
+//! Two profiles (Decided 1 January 2027). The default session is the single-group profile:
+//! 2 to 8 players and a leader fixed for the session's life. Session::with_succession is
+//! the cell profile: 5 to 64 players, an agreed starting roster, and three of five voters
+//! who confirm each session revision and replace a silent leader.
 //! In both modes one leader creates the session, admits candidates, readmits a returning member at its old
 //! index, marks a member departed when it drops its own track, relays the retained set to every
 //! newcomer (tombstones first, then markers, then a snapshot barrier) on the catch-up lane, and

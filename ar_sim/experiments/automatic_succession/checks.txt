@@ -1,0 +1,77 @@
+Checked 210 placement cases and all quorum sizes.
+Checked 66 excluded pilot rows, 960 primary rows, 120 timeout variants and 140 exploratory pre-vote rows.
+Verified input pairing, reference hashes of study code, denominators, costs, ledger, election and partition accounting.
+Study,scenario,policy,timer,n,elections_any,conflicts,all_live_agree_value,all_live_agree_leader,median_election_ms,median_new_grant_ms,median_bits
+primary,intact,fixed,650,10,0,0,10,10,,,28544.0
+primary,intact,quorum5,650,10,0,0,10,10,,,32640.0
+primary,intact,quorum8,650,10,0,0,10,10,,,34944.0
+primary,intact,quorum64,650,10,0,0,10,10,,,77952.0
+primary,stop,fixed,650,30,0,0,0,0,,,24960.0
+primary,stop,timeout,650,30,30,0,30,30,569.9616,569.9616,27136.0
+primary,stop,quorum5,650,30,30,0,30,30,596.3685,624.5331,34816.0
+primary,stop,quorum8,650,30,30,0,30,30,596.3262,627.4652,39808.0
+primary,stop,quorum64,650,30,30,0,30,30,596.1068,627.1811,132992.0
+primary,stop,election_only,650,30,30,0,30,30,596.3685,602.9022,30720.0
+primary,isolated,fixed,650,30,0,0,30,30,,,36608.0
+primary,isolated,timeout,650,30,30,30,0,30,569.9616,569.9616,37888.0
+primary,isolated,quorum5,650,30,30,0,30,30,596.3685,624.5331,64000.0
+primary,isolated,quorum8,650,30,30,0,30,30,596.3262,627.1422,68992.0
+primary,isolated,quorum64,650,30,30,0,30,30,595.7468,626.6442,162176.0
+primary,isolated,election_only,650,30,30,30,0,30,596.3685,602.9022,41472.0
+primary,even,fixed,650,10,0,0,10,10,,,36608.0
+primary,even,timeout,650,10,10,10,0,10,569.5688,569.5688,37888.0
+primary,even,quorum5,650,10,10,0,10,10,2626.6336,2844.9837,98656.0
+primary,even,quorum8,650,10,10,0,10,10,2664.4007,2699.2996,144896.0
+primary,even,quorum64,650,10,10,0,10,10,2661.0584,2691.4608,660096.0
+primary,even,election_only,650,10,10,10,0,10,2529.1322,2738.1369,87744.0
+primary,A33,fixed,650,10,0,0,10,10,,,36608.0
+primary,A33,quorum5,650,10,10,0,10,10,2530.1982,2654.2088,114752.0
+primary,A33,quorum8,650,10,10,0,10,10,2576.0214,2663.0319,139264.0
+primary,A33,quorum64,650,10,10,0,10,10,637.2346,706.8194,342784.0
+primary,A31,fixed,650,10,0,0,10,10,,,36608.0
+primary,A31,quorum5,650,10,10,0,10,10,598.1774,630.9441,70016.0
+primary,A31,quorum8,650,10,10,0,10,10,604.121,670.7142,81024.0
+primary,A31,quorum64,650,10,10,0,10,10,2547.7034,2576.4942,420608.0
+primary,hidden,fixed,650,30,0,0,0,0,,,25728.0
+primary,hidden,timeout,650,30,30,30,0,30,620.0032,620.0032,27904.0
+primary,hidden,quorum5,650,30,30,0,30,30,671.5341,693.7803,39808.0
+primary,hidden,quorum8,650,30,30,0,30,30,672.9113,700.8453,47104.0
+primary,hidden,quorum64,650,30,30,0,30,30,672.7751,701.9333,183296.0
+primary,hidden,election_only,650,30,30,30,0,30,643.3946,651.7198,31488.0
+primary,brief,fixed,650,30,0,0,30,30,,,29440.0
+primary,brief,quorum5,650,30,7,0,30,30,597.1331,628.6393,33536.0
+primary,brief,quorum8,650,30,7,0,30,30,597.1331,632.0129,35840.0
+primary,brief,quorum64,650,30,7,0,30,30,595.6034,628.04,78848.0
+primary,two_stops,fixed,650,10,0,0,0,0,,,24960.0
+primary,two_stops,quorum5,650,10,10,0,10,10,720.8104,748.8255,33280.0
+primary,two_stops,quorum8,650,10,10,0,10,10,718.3643,748.8991,38272.0
+primary,two_stops,quorum64,650,10,10,0,10,10,714.168,744.3203,131456.0
+primary,loss,fixed,650,10,0,0,0,0,,,24960.0
+primary,loss,quorum5,650,10,10,0,10,10,596.0853,626.0418,34816.0
+primary,loss,quorum8,650,10,10,0,10,10,596.3396,629.7073,39808.0
+primary,loss,quorum64,650,10,10,0,10,10,594.0494,625.2604,127104.0
+primary,restart,fixed,650,10,0,0,10,10,,,28288.0
+primary,restart,quorum5,650,10,10,0,10,10,596.0853,623.6715,34816.0
+primary,restart,quorum8,650,10,10,0,10,10,592.0281,626.4244,39808.0
+primary,restart,quorum64,650,10,10,0,10,10,593.2791,624.8094,132992.0
+sensitivity,stop,quorum5,350,30,30,0,30,30,292.7354,322.7833,34688.0
+sensitivity,stop,quorum5,950,30,30,0,30,30,891.8608,925.9059,35072.0
+sensitivity,brief,quorum5,350,30,30,0,30,30,289.9481,320.5945,42880.0
+sensitivity,brief,quorum5,950,30,0,0,30,30,,,33536.0
+prevote,stop,quorum5,650,30,30,0,30,30,624.5228,657.1473,37696.0
+prevote,isolated,quorum5,650,10,10,0,10,10,616.8017,643.8405,66880.0
+prevote,even,quorum5,650,10,0,0,10,10,,,51840.0
+prevote,A33,quorum5,650,10,0,0,10,10,,,51840.0
+prevote,A31,quorum5,650,10,10,0,10,10,631.8522,661.3001,72320.0
+prevote,hidden,quorum5,650,10,10,0,10,10,706.1426,736.0851,42688.0
+prevote,brief,quorum5,650,30,1,0,30,30,631.7607,663.2416,33536.0
+prevote,two_stops,quorum5,650,10,10,0,10,10,752.1752,792.4169,35456.0
+prevote,loss,quorum5,650,10,10,0,10,10,619.6164,643.8405,37696.0
+prevote,restart,quorum5,650,10,10,0,10,10,616.8017,643.8405,37696.0
+All 66 pilot traces agree with the pilot table.
+Passed stop, isolation, hidden-decision, restart and first-backup failure regression tests.
+Primary replicated 570 conflict 0 value convergence 570 leader agreement 570 same-side misses 0 of 11245704
+Timing sensitivity 120 conflict 0 value convergence 120 leader agreement 120 same-side misses 0 of 2591820
+Exploratory pre-vote 140 conflict 0 value convergence 140 leader agreement 140 same-side misses 0 of 2680935
+Excluded pilot and reported all unresolved or inconsistent trials separately.
+Validated paired false elections, incumbent retention, backup order, final values and leaders.

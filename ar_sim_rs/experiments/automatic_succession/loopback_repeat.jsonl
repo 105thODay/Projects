@@ -1,0 +1,6 @@
+{"peers": 8, "cells": 1, "stopped": 0, "explicit_leave": false, "survivors": 8, "writer_indices": [0], "term": 64, "peak_rolling_bits": 133728, "deferrals": 2, "ledger_violations": 0, "decode_failures": 0, "send_failures": 0}
+{"peers": 8, "cells": 1, "stopped": 1, "explicit_leave": false, "survivors": 7, "writer_indices": [1], "term": 129, "peak_rolling_bits": 132792, "deferrals": 3, "ledger_violations": 0, "decode_failures": 0, "send_failures": 0}
+{"peers": 8, "cells": 1, "stopped": 2, "explicit_leave": false, "survivors": 6, "writer_indices": [2], "term": 130, "peak_rolling_bits": 143000, "deferrals": 3, "ledger_violations": 0, "decode_failures": 0, "send_failures": 0}
+{"peers": 8, "cells": 1, "stopped": 3, "explicit_leave": false, "survivors": 5, "writer_indices": [], "term": 64, "peak_rolling_bits": 117504, "deferrals": 27, "ledger_violations": 0, "decode_failures": 0, "send_failures": 0}
+{"peers": 8, "cells": 1, "stopped": 1, "explicit_leave": true, "survivors": 7, "writer_indices": [1], "term": 129, "peak_rolling_bits": 138248, "deferrals": 8, "ledger_violations": 0, "decode_failures": 0, "send_failures": 0}
+{"peers": 64, "cells": 8, "stopped": 1, "explicit_leave": false, "survivors": 63, "writer_indices": [1], "term": 129, "peak_rolling_bits": 136800, "deferrals": 4, "ledger_violations": 0, "decode_failures": 0, "send_failures": 0}

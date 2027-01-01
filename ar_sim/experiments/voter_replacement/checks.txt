@@ -1,0 +1,28 @@
+pilot 52 complete rows, paired input signatures and accounting verified
+main 444 complete rows, paired input signatures and accounting verified
+timing 48 complete rows, paired input signatures and accounting verified
+extension 102 complete rows, paired input signatures and accounting verified
+sweep 120 complete rows, paired input signatures and accounting verified
+validation 96 complete rows, paired input signatures and accounting verified
+intact 48 complete rows, paired input signatures and accounting verified
+Verified all traces for the final pilot and enumerated 600 pairs of majorities.
+Sample  Arm   N   Completed  Unresolved  Conflicting  Max sender bits  Same-side misses / total
+main fixed 132 42 90 0 161144 0 / 2864299
+main direct 132 101 0 31 159904 0 / 2864299
+main guarded 138 72 66 0 159792 0 / 2994772
+main backup 42 36 6 0 141104 0 / 926352
+timing guarded 48 36 12 0 141128 0 / 1012590
+extension guarded 6 6 0 0 141128 0 / 122774
+extension backup 96 60 36 0 159792 0 / 2068420
+sweep guarded 120 118 2 0 141128 0 / 2531475
+validation backup 96 73 23 0 141168 0 / 1941600
+intact backup 48 48 0 0 141000 0 / 1017828
+Matched guard vs. backup on 138 identical 650 ms schedules. Added 24 completions, no regressions in this matrix.
+interrupted n 12 medians since coordinator stopped (ms) resume_ms=602.6879 activated_ms=638.3947 new_grant_ms=1517.2546 all_live_ms=1541.5289
+saved_grant n 12 medians since coordinator stopped (ms) resume_ms=602.6879 activated_ms=641.3622 new_grant_ms=1507.3779 all_live_ms=1541.6562
+Validated split decisions, incoming readiness, lost handoff and recovery of prior grants.
+500 ms race completions 24 / 24 brief split replacements 2 / 24 intact replacements 0 / 24
+650 ms race completions 1 / 24 brief split replacements 0 / 24 intact replacements 0 / 24
+all N 858 converged 592 conflicts 31 unresolved 235 urgent misses same side 0 / 18344409 opposite sides 85241 / 422283 peak sender bits 161144
+guarded with or without backup N 594 converged 449 conflicts 0 unresolved 145 urgent misses same side 0 / 12615811 opposite sides 57215 / 349211 peak sender bits 159792
+Checked all 39 earlier pilot traces. Both development passes remain excluded.

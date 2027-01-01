@@ -1,0 +1,12 @@
+Matched (7201, 4, 2, 650) direct split
+Matched (7201, 4, 3, 650) guarded split
+Matched (7202, 7, 4, 650) backup interrupted
+Matched (7203, 14, 4, 650) backup saved_grant
+Matched (7201, 15, 4, 650) backup no_copy
+Matched (7212, 13, 3, 650) guarded early_join
+Matched (7212, 8, 3, 650) guarded late_join
+Matched (7201, 4, 4, 650) backup split
+Matched (7220, 10, 4, 500) backup brief
+Matched (7234, 10, 4, 500) backup brief
+Matched (7224, 11, 4, 650) backup race
+Matched (7234, 0, 4, 500) backup intact

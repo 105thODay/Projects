@@ -1,0 +1,29 @@
+codec self-test: 16 participants, charged = payload + 28 B UDP/IP + 28 B auth; datagram limit 1200 B
+mode           kind             payload  charged  encode_us  decode_us  check
+xml_specified  event               1214     1270      23.22      19.16  pass  (exceeds datagram)
+xml_specified  state                925      981      11.79      22.01  pass
+xml_specified  control              811      867       9.34      14.52  pass
+xml_specified  repair_request       541      597       6.11       7.08  pass
+xml_specified  repair_status        522      578       5.17       6.42  pass
+xml_specified  calibration          751      807       7.85      27.13  pass
+xml_lean       event                601      657      10.09      20.20  pass
+xml_lean       state                506      562      12.00      20.31  pass
+xml_lean       control              432      488       6.82       8.39  pass
+xml_lean       repair_request       341      397       5.28       6.56  pass
+xml_lean       repair_status        321      377       4.39      28.77  pass
+xml_lean       calibration          409      465       5.13      16.94  pass
+tak_specified  event               1002     1058      17.55      47.59  pass
+tak_specified  state                713      769      15.00       6.01  pass
+tak_specified  control              566      622       7.72       4.72  pass
+tak_specified  repair_request       296      352       5.37       0.43  pass
+tak_specified  repair_status        277      333       3.42       2.64  pass
+tak_specified  calibration          506      562       6.38       5.14  pass
+tak_lean       event                445      501      10.58       6.61  pass
+tak_lean       state                350      406       6.87       5.95  pass
+tak_lean       control              243      299       4.72       5.16  pass
+tak_lean       repair_request       150      206       3.25       1.24  pass
+tak_lean       repair_status        129      185       3.25       1.10  pass
+tak_lean       calibration          220      276       3.63       3.30  pass
+corruption sweep (tak_lean event, 445 single-byte flips): 398 rejected, 22 decoded to the original, 25 decoded to a different message
+  (a different message is what the transport's authentication tag exists to stop; the codec alone cannot)
+codec self-test: 0 failures

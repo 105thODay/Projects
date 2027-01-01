@@ -1,0 +1,7 @@
+EVENT 1500.07 stop 0 64 0
+EVENT 1500.07 stop 1 64 0
+EVENT 2209.35 campaign 2 130 0
+EVENT 2229 elected 2 130 0
+EVENT 2245.37 chosen 6 130 1
+EVENT 2263.72 grant 2 130 1
+RESULT seed=6101 case_id=8 arm_id=4 timeout_ms=650 input_id=2744454244850364247 A_size=64 voters_A=8 writer_physical=0 ask_ms=1620 alive=62 attempts=1 elections=1 start_ms=709.348111111 election_ms=728.997444444 first_replacement=2 final_leader=2 active=1 agree_leader=62 preemptions=0 dual_claim=0 old_stepdown=0 leaders_at_4000=1 learned_at_4000=62 elected_before_4000=1 first_grant_ms=2263.72233333 first_writer=2 first_value=1 first_chosen=1 first_chosen_ms=2245.37166667 replacement_grant_ms=763.722333333 incumbent_granted=0 grant_at_fault=0 learned_at_fault=0 recovered=0 A_learn_ms=657.994222222 A_by_4000=1 A_value=1 old_value=0 conflict=0 learned=62 disagree=0 converged=1 all_live_ms=777.994222222 old_return_ms=-1 stale_messages=0 lost_admin=0 admission_waits=8 admin_bits=38272 peak_admin_bits=6528 req=3 hb=33 prepare=1 promise=5 accept=1 ack=5 nack=0 peak_peer_bits=129632 ledger_violations=0 decode_errors=0 stable=21861 stable_miss=0 stable_max_ms=67.4735555556 stable_window=10395 stable_window_miss=0 cross=0 cross_miss=0 all_owed=21861 on_time=21861 repairs=0 session_frames=1305 session_age_p95_ms=361.104111111

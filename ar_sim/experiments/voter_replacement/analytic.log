@@ -1,0 +1,28 @@
+timing vectors (L = I + (k+1)T + D + P + U, exact):
+  pass  timing_45Hz_0_erased   83.222223 ms  within 100 ms
+  pass  timing_45Hz_1_erased   105.444445 ms  over 100 ms
+  pass  timing_45Hz_2_erased   127.666667 ms  over 100 ms
+  pass  timing_45Hz_3_erased   149.888889 ms  over 100 ms
+  pass  timing_60Hz_0_erased   77.666667 ms  within 100 ms
+  pass  timing_60Hz_1_erased   94.333334 ms  within 100 ms
+  pass  timing_60Hz_2_erased   111.000000 ms  over 100 ms
+  pass  timing_60Hz_3_erased   127.666667 ms  over 100 ms
+  pass  timing_90Hz_0_erased   72.111112 ms  within 100 ms
+  pass  timing_90Hz_1_erased   83.222223 ms  within 100 ms
+  pass  timing_90Hz_2_erased   94.333334 ms  within 100 ms
+  pass  timing_90Hz_3_erased   105.444445 ms  over 100 ms
+deadline boundary vectors (inclusive limit):
+  pass  elapsed 99000 us, U 1000 us, correct 1, applied 1 -> pass
+  pass  elapsed 99001 us, U 1000 us, correct 1, applied 1 -> fail
+  pass  elapsed 98999 us, U 1000 us, correct 1, applied 1 -> pass
+  pass  elapsed 50000 us, U 1000 us, correct 0, applied 1 -> fail
+  pass  elapsed 50000 us, U 1000 us, correct 1, applied 2 -> fail
+  pass  elapsed -1 us, U 1000 us, correct 0, applied 0 -> fail
+rolling-window edges (window (t - 1 s, t], charge at transmit start):
+  pass  200000 bits at one instant in an empty ledger: allowed exactly at the ceiling
+  pass  one more bit one tick later: denied
+  pass  one more bit one tick before the charge ages out: denied
+  pass  one more bit exactly 1 s after the charge: allowed (the charge has left the window)
+  pass  boundary-straddling burst (120000 + 120000 bits, 0.2 s apart): denied
+  pass  the same second burst exactly 1 s after the first: allowed
+analytic checks: 0 failures

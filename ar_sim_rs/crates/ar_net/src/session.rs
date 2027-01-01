@@ -34,6 +34,7 @@
 //! Every time is nanoseconds on the caller's monotonic clock, named `t_ns`.
 
 mod succession;
+pub use succession::storage::Startup;
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -215,6 +216,8 @@ pub struct Session {
     // The latest session record: written by the leader, applied by everyone else.
     /// Present only for the opt-in fixed-voter session.
     succession: Option<succession::Succession>,
+    store: Option<succession::storage::Store>,
+    storage_error: Option<std::io::Error>,
     /// Founder in ordinary mode, last confirmed writer in automatic mode.
     leader_uid: Option<String>,
     /// Counts every change to the record; a member applies only a higher one.
@@ -317,7 +320,7 @@ impl Session {
 
     /// The marker controls are unlocked (HICD `on_markers_ready`).
     pub fn markers_ready(&self) -> bool {
-        self.ready() && self.markers_ready
+        self.ready() && self.markers_ready && self.store.is_none()
     }
 
     /// Left on purpose: the caller sends this device's own track with stale before start.
@@ -378,6 +381,9 @@ impl Session {
             "leader_uid": self.leader_uid,
             "writer_term": self.writer_term(),
             "authority_pending": self.authority_pending(),
+            "durable": self.store.is_some(),
+            "authority_writes": self.authority_writes(),
+            "storage_failed": self.storage_error.is_some(),
             "state": self.state.name(),
             "index": self.my_index,
             "epoch": self.epoch,
@@ -468,7 +474,7 @@ impl Session {
     /// so a newcomer never draws a marker that is already deleted. One run serves every
     /// newcomer; one that joins partway asks for what the barrier shows it missed.
     fn start_catchup(&mut self, t_ns: u64) {
-        if !self.lane.is_empty() {
+        if self.store.is_some() || !self.lane.is_empty() {
             return;
         }
         let dead = self.tombstones.keys().copied().map(LaneItem::Tombstone);
@@ -617,7 +623,7 @@ impl Session {
     /// A newcomer asks the leader for items. Naming none asks for a whole run. Named items go
     /// to the front of the lane, each at most once a second however many ask.
     fn on_catchup_request(&mut self, request: CatchupRequest, t_ns: u64) {
-        if !self.config.leader {
+        if self.store.is_some() || !self.config.leader {
             return;
         }
         if request.missing.is_empty() {
@@ -795,6 +801,9 @@ impl Session {
     /// A marker create heard on the air (first copy, repair or catch-up). A tombstone
     /// outranks it, so a late create never brings a deleted marker back.
     pub fn on_marker(&mut self, marker: ItemId, wire: &[u8]) {
+        if self.store.is_some() {
+            return;
+        }
         if self.tombstones.contains_key(&marker) {
             self.counters.creates_after_tombstone += 1;
         } else if let Entry::Vacant(slot) = self.markers.entry(marker) {
@@ -807,6 +816,9 @@ impl Session {
 
     /// A delete, heard or this device's own: the marker goes and its tombstone stays.
     fn apply_delete(&mut self, delete: &MarkerDelete, wire: &[u8]) {
+        if self.store.is_some() {
+            return;
+        }
         let marker = delete.target;
         self.markers.remove(&marker);
         if let Entry::Vacant(slot) = self.tombstones.entry(marker) {
@@ -854,6 +866,9 @@ impl Session {
         else {
             return Err(Refusal::NotMember);
         };
+        if !self.mark_left(true) {
+            return Err(Refusal::NotReady);
+        }
         if let Some(s) = self.succession.as_mut() {
             s.cancel_round();
             self.config.leader = false;
@@ -1005,6 +1020,9 @@ impl Session {
     /// The newcomer's catch-up: ask for what the barrier lists and it lacks, and unlock the
     /// marker controls once it holds it all. With no barrier in time, ask for everything.
     fn catchup_tick(&mut self, t_ns: u64, out: &mut Vec<Outgoing>) {
+        if self.store.is_some() {
+            return;
+        }
         let mut missing = self.missing();
         let heard_barrier = self.barrier.is_some();
         if heard_barrier && missing.is_empty() {
@@ -1054,7 +1072,7 @@ impl Session {
             self.note(how, took, waiting_on, self.heard_at_epoch.len() as i64);
             self.state = State::Ready;
             self.indications.push(Indication::JoinReady);
-            if self.markers_ready {
+            if self.markers_ready() {
                 self.indications.push(Indication::MarkersReady);
             }
         }

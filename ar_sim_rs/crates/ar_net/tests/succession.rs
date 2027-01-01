@@ -401,3 +401,51 @@ fn nonvoter_can_take_over_but_cannot_supply_a_vote() {
     net.run(&[1, 2, 3, 5, 6, 7], 1400);
     assert_eq!(net.peers[5].state, State::Closed);
 }
+
+#[cfg(unix)]
+#[test]
+fn sole_intersecting_voter_recovers_chosen_edit_then_elects_writer() {
+    use ar_net::session::Startup;
+    let dir = std::env::temp_dir().join(format!("ar-intersection-{}", std::process::id()));
+    let roster = (0..8).map(Uid).collect::<Vec<_>>();
+    let open =
+        |mode, now| Session::durable_succession(config(1), 0, &roster, now, &dir, mode).unwrap();
+    let mut net = Net::new(8);
+    net.peers[1] = open(Startup::Create, 0);
+    net.drop_track(0, 7);
+    for _ in 0..8 {
+        net.step(&[0, 1, 2], &|_, _, msg| {
+            !matches!(
+                msg,
+                Draft::Authority(Authority {
+                    action: Action::Accepted,
+                    ..
+                })
+            )
+        });
+    }
+    // Voters 0,1,2 accepted the edit. Nobody received a certificate.
+    assert_eq!(net.peers[0].epoch(), 1);
+    net.queue.clear();
+    drop(std::mem::take(&mut net.peers[1]));
+    net.peers[1] = open(Startup::Resume, net.now);
+    assert_eq!(net.peers[1].epoch(), 1);
+    let live = [1, 3, 4, 5, 6];
+    net.run(&live, 2500);
+    for i in live {
+        let p = &net.peers[i];
+        assert_eq!(p.present_mask(), 0x7f);
+        assert_eq!(p.epoch(), 2);
+        assert_eq!(p.leader(), Some(Uid(1)));
+        assert_eq!(p.summary()["revision"], 3);
+    }
+    drop(std::mem::take(&mut net.peers[1]));
+    net.peers[1] = open(Startup::Resume, net.now);
+    assert!(!net.peers[1].is_leader());
+    assert_eq!(net.peers[1].present_mask(), 0x7f);
+    net.run(&live, 500);
+    assert!(net.peers[1].is_leader());
+    assert_eq!(net.peers[1].summary()["revision"], 3);
+    drop(net);
+    std::fs::remove_dir_all(dir).unwrap();
+}

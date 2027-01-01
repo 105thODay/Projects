@@ -13,6 +13,7 @@
 //!             The preflight and the qualification multicast check use it.
 //!   session   `role=leader|member uid=<8 hex> session=<8 hex>`: L5 per `ar_net::session`. Members
 //!             join (at `join_at_s`), are admitted, catch up and then send.
+//!             Persistent runs use voter_dir=, voter_start=create|resume and input_hz=0.
 //!             Optional succession= lists at least five comma-separated UIDs in roster order.
 //!             Members can rejoin (`leave_at_s`, `rejoin_at_s`); the leader closes at `close_at_s`.
 //!
@@ -48,7 +49,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use crate::Args;
 use ar_net::api::{Indication, Refusal, Uid};
 use ar_net::ledger::{Class, Ledger};
-use ar_net::session::{Outgoing, Session, SessionConfig, MARKER_LOCAL_BASE};
+use ar_net::session::{Outgoing, Session, SessionConfig, Startup, MARKER_LOCAL_BASE};
 
 const MAX_REPAIR_LIST: usize = 32;
 const RESEND_HOLDOFF_NS: u64 = 100_000_000;
@@ -57,6 +58,7 @@ const SESSION_INDEX_SPACE: usize = 64;
 
 struct SessionArgs {
     succession: Option<Vec<Uid>>,
+    storage: Option<(std::path::PathBuf, Startup)>,
     leader: bool,
     uid: String,
     session: u32,
@@ -166,7 +168,21 @@ impl Config {
                         .collect::<Result<Vec<_>, _>>()?,
                 )
             };
+            let dir = args.text("voter_dir", "");
+            let startup = args.text("voter_start", "");
+            let storage = match (dir.is_empty(), startup.as_str(), succession.is_some()) {
+                (true, "", _) => None,
+                (false, "create", true) => Some((dir.into(), Startup::Create)),
+                (false, "resume", true) => Some((dir.into(), Startup::Resume)),
+                _ => {
+                    return Err(
+                        "supply succession=, voter_dir= and voter_start=create|resume together"
+                            .into(),
+                    )
+                }
+            };
             Mode::Session(SessionArgs {
+                storage,
                 succession,
                 leader: role == "leader",
                 uid,
@@ -227,7 +243,7 @@ impl Config {
             ("opportunity_hz", config.opportunity_hz),
             ("session_hz", config.session_hz),
         ] {
-            if value <= 0.0 {
+            if !value.is_finite() || value <= 0.0 {
                 return Err(format!("{name} must be positive"));
             }
         }
@@ -236,6 +252,11 @@ impl Config {
         }
         if config.input_hz < 0.0 || config.marker_hz < 0.0 || config.delete_hz < 0.0 {
             return Err("input_hz, marker_hz and delete_hz must not be negative".into());
+        }
+        if matches!(&config.mode, Mode::Session(s) if s.storage.is_some())
+            && (config.input_hz != 0.0 || config.marker_hz != 0.0 || config.delete_hz != 0.0)
+        {
+            return Err("durable voter runs require input_hz=0 marker_hz=0 delete_hz=0 (event and marker recovery are separate)".into());
         }
         Ok(config)
     }
@@ -850,13 +871,8 @@ pub fn run(args: &Args) -> Result<(), String> {
             .map(|file| BufWriter::with_capacity(1 << 20, file))
             .map_err(|e| format!("{}: {e}", path.display()))
     };
-    let tx_log = open_log(format!("tx_{log_id}.csv"))?;
-    let rx_log = open_log(format!("rx_{log_id}.csv"))?;
-
-    let socket = open_socket(&config)?;
-    let receive_socket = socket
-        .try_clone()
-        .map_err(|e| format!("socket clone: {e}"))?;
+    let resuming =
+        matches!(&config.mode, Mode::Session(s) if matches!(s.storage, Some((_,Startup::Resume))));
     let participants = config.participants();
     let codec = CotCodec::new(WireForm::TakLean, participants, config.session_seed);
     let start = Instant::now();
@@ -868,7 +884,12 @@ pub fn run(args: &Args) -> Result<(), String> {
     // The schedule of HICD calls this device issues: the harness plays the person.
     let (mut join_at, mut leave_at, mut rejoin_at, mut close_at) = match &config.mode {
         Mode::Session(s) if s.succession.is_some() => (
-            Some(s.join_at_ns),
+            // A resume must not automatically undo a persisted leave or closed session.
+            if s.storage.is_some() {
+                None
+            } else {
+                Some(s.join_at_ns)
+            },
             s.leave_at_ns,
             s.rejoin_at_ns,
             s.close_at_ns,
@@ -891,7 +912,17 @@ pub fn run(args: &Args) -> Result<(), String> {
                 catchup_window_ns: s.catchup_window_ns,
                 end_us: utc_base_us + (config.duration_ns / 1000) as i64,
             };
-            Some(if let Some(initial) = &s.succession {
+            Some(if let Some((dir, startup)) = &s.storage {
+                Session::durable_succession(
+                    cfg,
+                    utc_base_us,
+                    s.succession.as_deref().unwrap(),
+                    if resuming { 1_000_000_000 } else { 0 },
+                    dir,
+                    *startup,
+                )
+                .map_err(|e| format!("authority storage {}: {e}", dir.display()))?
+            } else if let Some(initial) = &s.succession {
                 Session::with_succession(cfg, utc_base_us, initial, 0)
                     .map_err(|r| format!("invalid succession roster: {r}"))?
             } else {
@@ -899,6 +930,31 @@ pub fn run(args: &Args) -> Result<(), String> {
             })
         }
     };
+    let mut state_sequence: i64 = if matches!(&config.mode, Mode::Session(s) if s.storage.is_some())
+    {
+        // Allocate a fresh, nonoverlapping range for the process before any state.
+        session
+            .as_mut()
+            .unwrap()
+            .reserve_state_sequences(
+                ((config.duration_ns as f64 / 1e9) * config.opportunity_hz).ceil() as i64,
+            )
+            .map_err(|e| format!("state sequence reservation: {e}"))?
+    } else {
+        0
+    };
+    // A restarted sender cannot reconstruct rolling charges. Hold the exclusive
+    // lock through one full ledger window before receiving or sending traffic.
+    if resuming {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    // A refused second opener must not truncate the running instance's logs.
+    let tx_log = open_log(format!("tx_{log_id}.csv"))?;
+    let rx_log = open_log(format!("rx_{log_id}.csv"))?;
+    let socket = open_socket(&config)?;
+    let receive_socket = socket
+        .try_clone()
+        .map_err(|e| format!("socket clone: {e}"))?;
     let (fixed_id, uid) = match &config.mode {
         Mode::Fixed { id, .. } => (*id, String::new()),
         Mode::Session(s) => (-1, s.uid.clone()),
@@ -998,7 +1054,6 @@ pub fn run(args: &Args) -> Result<(), String> {
     let mut next_summary_ns = 0f64;
     let mut next_calibration_ns = config.calibration_period_ns / 2;
     let mut event_sequence: i64 = 0;
-    let mut state_sequence: i64 = 0;
     let mut highest_complete: i64 = 0;
     let mut recent_onsets: VecDeque<u64> = VecDeque::new();
     let mut events: HashMap<i64, Arc<Vec<u8>>> = HashMap::new();
@@ -1014,9 +1069,14 @@ pub fn run(args: &Args) -> Result<(), String> {
     let mut last_index: Option<i32> = None;
     let mut was_leaving = false;
 
+    let first_tick = if resuming {
+        start.elapsed().as_nanos() as u64
+    } else {
+        0
+    };
     let mut tick: u64 = 0;
     loop {
-        let tick_ns = seconds_ns(tick as f64 / config.opportunity_hz);
+        let tick_ns = first_tick + seconds_ns(tick as f64 / config.opportunity_hz);
         let elapsed = start.elapsed().as_nanos() as u64;
         if tick_ns > elapsed {
             std::thread::sleep(Duration::from_nanos(tick_ns - elapsed));
@@ -1108,6 +1168,10 @@ pub fn run(args: &Args) -> Result<(), String> {
                     }
                 }
                 s.tick(now, &mut l5_out);
+                if let Some(err) = s.storage_error() {
+                    stop.store(true, Ordering::Relaxed);
+                    return Err(format!("authority storage failure: {err}"));
+                }
                 let leaving = s.leaving_now();
                 if leaving && !was_leaving {
                     // HICD leave_session: this member's own track goes out with stale before start.

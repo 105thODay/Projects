@@ -1,0 +1,328 @@
+--- a/alignment.cpp
++++ b/alignment.cpp
+@@ -1,4 +1,4 @@
+-#include "alignment.hpp"
++#include "world.hpp"
+
+ #include <algorithm>
+ #include <cmath>
+@@ -39,10 +39,6 @@
+       return std::sqrt(-2.0 * std::log(u1)) * std::cos(2.0 * cPI * u2);
+    }
+
+-   double Seconds(SimTime aTime)
+-   {
+-      return static_cast<double>(aTime) / static_cast<double>(TimeUnit::cPER_S);
+-   }
+ }
+
+ // ---------------------------------------------------------------- motion
+@@ -95,26 +91,7 @@
+
+ TruthPose Motion::At(int aNode, SimTime aTime)
+ {
+-   const double t = Seconds(aTime);
+-   Extend(aNode, t);
+-   const std::vector<Segment>& segments = mSegments[static_cast<size_t>(aNode)];
+-   auto it = std::upper_bound(segments.begin(), segments.end(), t, [](double aT, const Segment& aSegment) { return aT < aSegment.mT1; });
+-   const Segment& segment = (it == segments.end()) ? segments.back() : *it;
+-   const double span = segment.mT1 - segment.mT0;
+-   const double f    = (span > 0.0) ? std::min(std::max((t - segment.mT0) / span, 0.0), 1.0) : 1.0;
+-   const double phase = mPhase[static_cast<size_t>(aNode)];
+-   TruthPose pose;
+-   pose.mX  = segment.mX0 + f * (segment.mX1 - segment.mX0);
+-   pose.mY  = segment.mY0 + f * (segment.mY1 - segment.mY0);
+-   pose.mVx = (span > 0.0) ? (segment.mX1 - segment.mX0) / span : 0.0;
+-   pose.mVy = (span > 0.0) ? (segment.mY1 - segment.mY0) / span : 0.0;
+-   const bool moving = (pose.mVx != 0.0 || pose.mVy != 0.0);
+-   pose.mZ   = Walk::cEYE_HEIGHT_M + (moving ? Walk::cBOB_M * std::sin(2.0 * cPI * Walk::cBOB_HZ * t + phase) : 0.0);
+-   pose.mVz  = moving ? Walk::cBOB_M * 2.0 * cPI * Walk::cBOB_HZ * std::cos(2.0 * cPI * Walk::cBOB_HZ * t + phase) : 0.0;
+-   pose.mYaw   = segment.mHeading + Walk::cSCAN_RAD * std::sin(2.0 * cPI * t / Walk::cSCAN_PERIOD_S + phase);
+-   pose.mPitch = Walk::cPITCH_RAD * std::sin(2.0 * cPI * t / Walk::cPITCH_PERIOD_S + 2.0 * phase);
+-   pose.mRoll  = Walk::cROLL_RAD * std::sin(2.0 * cPI * t / Walk::cROLL_PERIOD_S + 3.0 * phase);
+-   return pose;
++   return study::path[aNode].pose(aTime);
+ }
+
+ // ---------------------------------------------------------------- the positioning function (stub)
+@@ -146,7 +123,7 @@
+    {
+       for (int axis = 0; axis < 4; ++axis)
+       {
+-         state[static_cast<size_t>(axis)] = phi * state[static_cast<size_t>(axis)] + std::sqrt(1.0 - phi * phi) * sigma[axis] * Gauss(mRng);
++         state[static_cast<size_t>(axis)] = phi * state[static_cast<size_t>(axis)] + std::sqrt(1.0 - phi * phi) * sigma[axis] * study::normal(20+axis,aNode,tick);
+       }
+       tick += period;
+    }
+@@ -194,9 +171,9 @@
+    const double dy = peer.mY - me.mY;
+    const double c  = std::cos(me.mYaw);
+    const double s  = std::sin(me.mYaw);
+-   fix.mPose[0] = c * dx + s * dy + mConfig.mNearSigmaM * Gauss(mRng);    // caller body axes
+-   fix.mPose[1] = -s * dx + c * dy + mConfig.mNearSigmaM * Gauss(mRng);
+-   fix.mPose[2] = peer.mZ - me.mZ + mConfig.mNearSigmaM * Gauss(mRng);
+-   fix.mPose[3] = peer.mYaw - me.mYaw + mConfig.mNearSigmaYawRad * Gauss(mRng);
++   fix.mPose[0] = c * dx + s * dy + mConfig.mNearSigmaM * study::normal(30,aCaller*64+aPeer,fix.mTimestamp);    // caller body axes
++   fix.mPose[1] = -s * dx + c * dy + mConfig.mNearSigmaM * study::normal(31,aCaller*64+aPeer,fix.mTimestamp);
++   fix.mPose[2] = peer.mZ - me.mZ + mConfig.mNearSigmaM * study::normal(32,aCaller*64+aPeer,fix.mTimestamp);
++   fix.mPose[3] = peer.mYaw - me.mYaw + mConfig.mNearSigmaYawRad * study::normal(33,aCaller*64+aPeer,fix.mTimestamp);
+    return fix;
+ }
+--- a/simulation.hpp
++++ b/simulation.hpp
+@@ -15,6 +15,7 @@
+ #include <unordered_set>
+ #include <vector>
+
++#include "trial.hpp"
+ #include "alignment.hpp"
+ #include "cot_codec.hpp"
+ #include "doe_config.hpp"
+@@ -55,6 +56,7 @@
+ // One physical frame. Copied by value through the event queue.
+ struct Frame
+ {
++   SimTime request=0, admit=0;
+    int64_t              mTxId = -1;                  // assigned at transmit start
+    int                  mClass = 0;                  // FrameClass
+    int                  mOp = 0;                     // FrameOp
+@@ -363,7 +365,7 @@
+       int      mKind;
+       int      mNode;
+       int      mIndex;
+-      Frame    mFrame;
++      std::shared_ptr<Frame> mFrame;
+    };
+    struct EventOrder
+    {
+@@ -476,6 +478,13 @@
+    void OnScript(int aStep);
+    void SampleResources();
+    void Finish();
++   study::Trial trial;
++   std::shared_ptr<Frame> fanoutFrame;
++   study::Track ReadTrack(const Frame&);
++   void Sample(Node&);
++   void Transmit(Frame&);
++   void Accept(Node&,const Frame&);
++   void Score();
+
+    DoeConfig                                                  mConfig;
+    SimTime                                                    mPeriod;        // urgent opportunity period
+--- a/simulation.cpp
++++ b/simulation.cpp
+@@ -1,6 +1,8 @@
+ #include "simulation.hpp"
+
+ #include "corpus.hpp"
++#include "hooks.inc"
++#include "score.inc"
+
+ #include <algorithm>
+ #include <cmath>
+@@ -356,7 +358,7 @@
+    event.mKind  = aKind;
+    event.mNode  = aNode;
+    event.mIndex = 0;
+-   event.mFrame = aFrame;
++   event.mFrame = std::make_shared<Frame>(aFrame);
+    mQueue.push(event);
+ }
+
+@@ -385,13 +387,13 @@
+          OnGenerate(mNodes[static_cast<size_t>(event.mNode)], event.mIndex);
+          break;
+       case EventKind::cPUBLISH:
+-         OnPublish(mNodes[static_cast<size_t>(event.mNode)], event.mFrame);
++         OnPublish(mNodes[static_cast<size_t>(event.mNode)], *event.mFrame);
+          break;
+       case EventKind::cENCODE_DONE:
+-         OnEncodeDone(mNodes[static_cast<size_t>(event.mNode)], event.mFrame);
++         OnEncodeDone(mNodes[static_cast<size_t>(event.mNode)], *event.mFrame);
+          break;
+       case EventKind::cTX_END:
+-         OnTxEnd(event.mFrame);
++         OnTxEnd(*event.mFrame);
+          break;
+       case EventKind::cMOVE:
+       {
+@@ -419,8 +421,8 @@
+       case EventKind::cMANET_READY:
+       {
+          Node& node = mNodes[static_cast<size_t>(event.mNode)];
+-         event.mFrame.mMacEnqueue = mNow;
+-         node.mMac.push_back(event.mFrame);
++         event.mFrame->mMacEnqueue = mNow;
++         node.mMac.push_back(*event.mFrame);
+          mResult.macHigh = std::max(mResult.macHigh, static_cast<long>(node.mMac.size()));
+          TryGrant();
+          break;
+@@ -449,12 +451,14 @@
+    }
+    mNow = mEnd;
+    Finish();
++   Score();
+ }
+
+ // ---------------------------------------------------------------- sender: inputs and generation
+
+ void Simulation::OnInput(Node& aNode)
+ {
++   trial.inputs=mix(trial.inputs ^ mix(mNow*64+aNode.mId));
+    const SimTime lastInput = mEnd - mConfig.mDrainS * TimeUnit::cPER_S;
+    if (mNow >= lastInput)
+    {
+@@ -644,7 +648,12 @@
+ {
+    if (aWhat == cGENERATE_SESSION)
+    {
+-      aNode.mSessionPending = true;                  // the newest state goes out to everyone at the next opportunity with room
++      if(arm!="B0") return;
++      if(aNode.mStateRevision>0) {
++         trial.senders[aNode.mId].request=mNow;
++         ++trial.senders[aNode.mId].policy.requests;
++         aNode.mSessionPending=true;
++      }                  // the newest state goes out to everyone at the next opportunity with room
+       Schedule(mNow + PeriodFromMilliHz(mConfig.mSessionMilliHz), EventKind::cGENERATE, aNode.mId, aWhat);
+       return;
+    }
+@@ -652,7 +661,8 @@
+    {
+       if (!mAlign.empty())
+       {
+-         UpdateAlignment(aNode);
++         if(scenario!="mechanism") UpdateAlignment(aNode);
++         else std::fill_n(mAlign[aNode.mId].mError,4,0.);
+       }
+       if (mMotion)
+       {
+@@ -669,6 +679,7 @@
+       }
+       aNode.mStateRevision += 1;
+       aNode.mLastStateSample = mNow;
++      Sample(aNode);
+       for (PendingState& pending : aNode.mPendingState)
+       {
+          if (pending.mPending)
+@@ -1134,6 +1145,8 @@
+       std::copy(aNode.mStateVel, aNode.mStateVel + 3, frame.mVel);
+       if (Admit(aNode, FrameClass::cSTATE, Prepare(aNode, frame)))
+       {
++         frame.request=trial.senders[aNode.mId].request;
++         frame.admit=mNow;
+          Encode(aNode, frame);
+          aNode.mSessionPending = false;
+          mResult.sessionFrames += 1;
+@@ -1202,7 +1215,7 @@
+       // The radio is a black box: each frame waits out the radio's latency, in order, then
+       // takes its turn on the one channel. The data sheet gives the mean only; the shape is a knob.
+       const double  mean  = static_cast<double>(FromUs(mConfig.mManetLatencyUs));
+-      const double  draw  = Unit(mRngWifi);
++      const double  draw  = uniform(50,aNode.mId*32+2*aFrame.mOp+int(aFrame.mSession),mNow);
+       const SimTime delay = (mConfig.mManetTail == 0) ? static_cast<SimTime>(2.0 * mean * draw)
+                                                       : static_cast<SimTime>(-mean * std::log(1.0 - draw));
+       aNode.mManetReady = std::max(aNode.mManetReady, mNow + delay);
+@@ -1223,9 +1236,9 @@
+    const double good = bad * (1.0 - mConfig.mLossProb) / mConfig.mLossProb;
+    while (link.mUntil <= aTime)
+    {
+-      link.mBad    = link.mStarted ? !link.mBad : (Unit(mRngBurst) < mConfig.mLossProb);
++      link.mBad    = link.mStarted ? !link.mBad : (uniform(53,aSender*64+aRecipient) < mConfig.mLossProb);
+       link.mStarted = true;
+-      link.mUntil += std::max<SimTime>(1, static_cast<SimTime>(-(link.mBad ? bad : good) * std::log(1.0 - Unit(mRngBurst))));
++      link.mUntil += std::max<SimTime>(1, static_cast<SimTime>(-(link.mBad ? bad : good) * std::log(1.0 - uniform(52,aSender*64+aRecipient,link.mUntil))));
+    }
+    return link.mBad;
+ }
+@@ -1292,6 +1305,7 @@
+    aFrame.mTxId    = mNextTxId++;
+    aFrame.mTxStart = mNow;
+    aNode.mLedger.Charge(mNow, aFrame.mBits, urgent, repair);
++   Transmit(aFrame);
+    aNode.mReservedBits -= aFrame.mBits;
+    if (!urgent)
+    {
+@@ -1334,6 +1348,11 @@
+    }
+    std::string error;
+    aFrame.mWireOk = CheckWire(aFrame, error);
++   if(aFrame.mWireOk && aFrame.mOp==FrameOp::cSTATE) {
++      const auto x=ReadTrack(aFrame);
++      aFrame.mPose[0]=x.p.x; aFrame.mPose[1]=x.p.y;
++      aFrame.mVel[0]=x.v.x; aFrame.mVel[1]=x.v.y;
++   }
+    mResult.wireEmissionsDecoded += 1;
+    if (!aFrame.mWireOk)
+    {
+@@ -1474,7 +1493,7 @@
+       {
+          reason = LinkBad(aFrame.mSender, aRecipient, aFrame.mTxStart) ? "random_loss" : nullptr;
+       }
+-      else if (applies && Unit(mRngLoss) < mConfig.mLossProb)
++      else if (applies && uniform(51,aFrame.mSender*64+aRecipient,aFrame.mTxStart) < mConfig.mLossProb)
+       {
+          reason = "random_loss";                     // R0: independent per transmission and recipient
+       }
+@@ -1511,7 +1530,9 @@
+    {
+       arrival += FromUs(mConfig.mReorderUs);         // P0: held back, so it lands behind newer frames
+    }
+-   ScheduleFrame(arrival + FromUs(mConfig.mDecodeUs), EventKind::cPUBLISH, aRecipient, aFrame);
++   if(!fanoutFrame || fanoutFrame->mTxId!=aFrame.mTxId)
++      fanoutFrame=std::make_shared<Frame>(aFrame);
++   mQueue.push(Event{arrival+FromUs(mConfig.mDecodeUs),EventKind::cPUBLISH,mSeq++,EventKind::cPUBLISH,aRecipient,0,fanoutFrame});
+    if (mConfig.mDupProb > 0.0 && Unit(mRngFault) < mConfig.mDupProb)
+    {
+       ScheduleFrame(arrival + FromUs(mConfig.mDecodeUs + cDUPLICATE_DELAY_US), EventKind::cPUBLISH, aRecipient, aFrame);
+@@ -1775,6 +1796,7 @@
+          }
+       }
+    }
++   Accept(aNode,aFrame);
+    remote.mStateRevision = aFrame.mRevision;
+    remote.mStateSample   = aFrame.mSampleTime;
+    remote.mStateArrival  = mNow;
+@@ -1892,6 +1914,10 @@
+       message.mCalibrationEpoch = aFrame.mCalEpoch;
+       message.mPose[0] = aFrame.mPose[0];
+       message.mPose[1] = aFrame.mPose[1];
++      if(navigation() && aFrame.mSampleTime>=35*second) {
++         message.mFrameEpoch=2;
++         message.mPose[0]-=25; message.mPose[1]+=10;
++      }
+       message.mPose[2] = aFrame.mPose[2];
+       const TruthPose truth = mMotion ? const_cast<Motion&>(*mMotion).At(aFrame.mOrigin, aFrame.mSampleTime) : TruthPose();
+       Quaternion(aFrame.mPose[3], truth.mPitch, truth.mRoll, message.mPose + 3);
+@@ -2007,7 +2033,7 @@
+              message.mOnsetUs == expected.mOnsetUs && message.mCalibrationEpoch == expected.mCalibrationEpoch;
+       break;
+    case MessageKind::cSTATE:
+-      same = same && message.mEntity == expected.mEntity && message.mRevision == expected.mRevision &&
++      same = same && message.mFrameEpoch == expected.mFrameEpoch && message.mEntity == expected.mEntity && message.mRevision == expected.mRevision &&
+              message.mCalibrationEpoch == expected.mCalibrationEpoch &&
+              std::fabs(message.mPose[0] - expected.mPose[0]) <= cTOLERANCE_M && std::fabs(message.mPose[1] - expected.mPose[1]) <= cTOLERANCE_M &&
+              message.mSampleUs == expected.mSampleUs;
+@@ -2093,8 +2119,10 @@
+          continue;
+       }
+       const RemoteOwner& remote = aNode.mRemote[static_cast<size_t>(peer.mId)];
+-      if (remote.mStateSample < 0 || mNow - remote.mStateSample > FromUs(cFRESH_STATE_US) ||
+-          !mPositioning->Near(aNode.mId, peer.mId, remote.mStateSample))
++      const bool usable=remote.mStateSample>=0 && mNow-remote.mStateSample<=FromUs(cFRESH_STATE_US)
++                        && mPositioning->Near(aNode.mId,peer.mId,remote.mStateSample);
++      trial.anchor(aNode.mId,peer.mId,mNow,usable);
++      if (!usable)
+       {
+          continue;
+       }
+@@ -2110,7 +2138,9 @@
+                                        remote.mPubPose[2] + remote.mPubVel[2] * lead, remote.mPubPose[3] };
+       for (int axis = 0; axis < 4; ++axis)
+       {
+-         nearSum[axis] += measured[axis] - published[axis];
++         nearSum[axis] += axis==3 ? audit.innovation(aNode.mId,peer.mId,mNow,remote.mStateSample,
++                                                   fix.mTimestamp,measured[3],published[3])
++                                  : measured[axis] - published[axis];
+       }
+       nearCount += 1;
+       const double range = std::hypot(fix.mPose[0], fix.mPose[1]);

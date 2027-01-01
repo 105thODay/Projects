@@ -1,0 +1,10 @@
+# Scratch builds, smoke tests and generated recovery variant
+/build/
+/smoke.csv
+/recovery/build/
+/recovery/smoke.csv
+/recovery/authority_*.inc
+/recovery/build.py
+/recovery/run.py
+/recovery/source.sha256
+__pycache__/

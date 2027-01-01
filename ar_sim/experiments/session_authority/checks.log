@@ -1,0 +1,30 @@
+1080 rows, 30 paired schedules, 36 groups. All accounting and safety assertions passed.
+Two local checks with distinct IDs and no admission order give 51 items on union.
+primary intact_single writer 30 30 0 13.2422 23.5588 28.2561  25216.0 0 0 0
+primary intact_single council 30 30 0 29.5723 42.1081 44.0688  30400.0 0 0 0
+primary intact_single roster 30 30 0 27.7116 38.899 44.2746  72640.0 0 0 0
+primary isolated_writer writer 0 30 0 1804.1576 1815.9058 1824.3823 158.497 19712.0 0 0 0
+primary isolated_writer council 30 30 0 31.8123 43.0558 1825.0315 141.7469 29824.0 0 0 0
+primary isolated_writer roster 30 30 0 28.5377 41.1878 1823.6039 146.5616 71872.0 0 0 0
+primary four_four writer 30 0 30 16.9399 23.8313 1813.4815 138.5899 32256.0 0 0 0
+primary four_four council 0 0 0     167936.0 0 0 0
+primary four_four roster 0 0 0     1018624.0 0 0 0
+primary five_three writer 30 0 30 17.0202 23.8313 1813.3999 137.3854 32256.0 0 0 0
+primary five_three council 30 30 0 33.7612 77.928 1829.4951 150.0464 54528.0 0 0 0
+primary five_three roster 30 30 0 32.9717 46.6669 1830.9666 145.2169 203520.0 0 0 0
+primary split_writer_B writer 30 0 30 16.9949 23.8313 1813.8686 144.4253 32832.0 0 0 0
+primary split_writer_B council 30 30 0 34.0372 81.3058 1832.3336 150.0069 54528.0 0 0 0
+primary split_writer_B roster 30 0 30 45.6209 123.024 1839.7373 153.4851 240768.0 0 0 0
+primary split_writer_A writer 30 30 0 13.6913 26.0136 1811.7291 142.7994 32832.0 0 0 0
+primary split_writer_A council 30 30 0 34.0372 81.3058 1832.3336 150.0069 54528.0 0 0 0
+primary split_writer_A roster 30 0 30 45.6209 123.024 1839.7373 153.4851 240768.0 0 0 0
+primary intact_race writer 30 17 13 12.1025 18.8198 27.7543  26240.0 0 0 0
+primary intact_race council 30 17 13 28.5382 34.6847 45.3934  31616.0 0 0 0
+primary intact_race roster 30 17 13 26.6849 33.9638 44.9452  72896.0 0 0 0
+primary four_four_single writer 0 30 0 1804.8037 1825.4258 1819.0931 154.3021 23168.0 0 0 0
+primary four_four_single council 0 30 0 1813.9204 1831.0548 1832.3199 168.4543 50816.0 0 0 0
+primary four_four_single roster 0 30 0 1809.4893 1853.9711 1824.6689 167.4933 236288.0 0 0 0
+complete_evidence four_four council 0 30 0 1900.3471 2574.2996 1938.0543 269.7171 94848.0 0 0 0
+one_report_withheld four_four council 0 0 0     247808.0 0 0 0
+complete_evidence four_four roster 0 30 0 1986.5366 2611.5041 2042.3062 375.0419 509568.0 0 0 0
+one_report_withheld four_four roster 0 0 0     1634816.0 0 0 0

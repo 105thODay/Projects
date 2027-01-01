@@ -76,6 +76,10 @@ pub struct SessionRecord {
     pub roster: Vec<String>,
     /// Indices of members who have left; they stay listed (R16).
     pub departed: Vec<u32>,
+    /// Present only on the record that ends a lobby and starts a cell session. The roster
+    /// is then the seat order, and this is the admission policy for later joins: `c`
+    /// closed, `s` sponsored, `o` open (HICD 4.12, 4.13).
+    pub start: Option<char>,
     pub time_us: i64,
 }
 
@@ -86,6 +90,9 @@ pub struct JoinRequest {
     pub candidate: String,
     pub tak_version: u32,
     pub extensions: Vec<u32>,
+    /// Absent when the candidate asks for itself. Present when a member sponsors the
+    /// candidate: the member's identifier (HICD 4.13).
+    pub sponsor: Option<String>,
     pub time_us: i64,
 }
 
@@ -456,7 +463,10 @@ pub fn encode(draft: &Draft) -> Vec<u8> {
                             .collect::<Vec<_>>()
                             .join(","),
                     ),
-                ],
+                ]
+                .into_iter()
+                .chain(m.start.map(|policy| ("ap", policy.to_string())))
+                .collect::<Vec<_>>(),
             ),
             callsign: None,
             platform: None,
@@ -482,7 +492,10 @@ pub fn encode(draft: &Draft) -> Vec<u8> {
                             .collect::<Vec<_>>()
                             .join(","),
                     ),
-                ],
+                ]
+                .into_iter()
+                .chain(m.sponsor.clone().map(|sponsor| ("sp", sponsor)))
+                .collect::<Vec<_>>(),
             ),
             callsign: Some(format!("P-{}", m.candidate)),
             platform: Some(("ar_device", env!("CARGO_PKG_VERSION"))),
@@ -648,6 +661,9 @@ pub fn decode(wire: &[u8]) -> Result<Draft, DecodeError> {
                 marker_cap: number(&get("arm", "mk")?, "marker cap")?,
                 roster,
                 departed: list(get("arm", "dp")?)?,
+                start: get("arm", "ap")
+                    .ok()
+                    .and_then(|policy| policy.chars().next()),
                 time_us,
             }))
         }
@@ -656,6 +672,10 @@ pub fn decode(wire: &[u8]) -> Result<Draft, DecodeError> {
             candidate: participant(&get("arj", "o")?, "candidate")?,
             tak_version: number(&get("arj", "tv")?, "TAK version")?,
             extensions: list(get("arj", "xt")?)?,
+            sponsor: match get("arj", "sp") {
+                Ok(sponsor) => Some(participant(&sponsor, "sponsor")?),
+                Err(_) => None,
+            },
             time_us,
         })),
         "t-x-ar-b" => Ok(Draft::Barrier(Barrier {
@@ -722,6 +742,21 @@ mod tests {
                 marker_cap: 50,
                 roster: roster(8),
                 departed: vec![5],
+                start: None,
+                time_us: 1_794_577_632_000_000,
+            }),
+            Draft::Record(SessionRecord {
+                session: 0x8902_5cc1,
+                leader: roster(1)[0].clone(),
+                revision: 13,
+                epoch: 4,
+                phase: Phase::Match,
+                end_us: 1_794_579_432_000_000,
+                capacity: 64,
+                marker_cap: 50,
+                roster: roster(8),
+                departed: vec![],
+                start: Some('s'),
                 time_us: 1_794_577_632_000_000,
             }),
             Draft::Join(JoinRequest {
@@ -729,6 +764,15 @@ mod tests {
                 candidate: "a9162e74".into(),
                 tak_version: 1,
                 extensions: vec![AR_EXTENSION_ID],
+                sponsor: None,
+                time_us: 1_794_577_632_000_000,
+            }),
+            Draft::Join(JoinRequest {
+                session: 0x8902_5cc1,
+                candidate: "a9162e74".into(),
+                tak_version: 1,
+                extensions: vec![AR_EXTENSION_ID],
+                sponsor: Some(roster(2)[1].clone()),
                 time_us: 1_794_577_632_000_000,
             }),
             Draft::Barrier(Barrier {

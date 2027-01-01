@@ -47,7 +47,8 @@ use cot_draft::{
 };
 
 use crate::api::{
-    Admission, CellId, Dissolved, Indication, MarkerChange, MemberIndex, Refusal, RosterEntry, Uid,
+    Admission, AdmissionPolicy, CellId, Dissolved, Indication, MarkerChange, MemberIndex, Profile,
+    Refusal, RosterEntry, Uid, CELL_PLAYERS, GROUP_PLAYERS,
 };
 use crate::ledger::Class;
 
@@ -87,6 +88,16 @@ const MAX_REQUEST_ITEMS: usize = 40;
 const LEADER_ABSENT_NS: u64 = 10 * SECOND_NS;
 /// A newcomer that hears no barrier asks for the whole set this long after one catch-up window.
 const NO_BARRIER_GRACE_NS: u64 = 2 * SECOND_NS;
+/// The writer resends the record that started a cell session to one outsider at most this often.
+const START_RESEND_HOLDOFF_NS: u64 = 5 * SECOND_NS;
+/// A member counts as transmitting while its avatar state was heard within this.
+const TRANSMITTING_NS: u64 = SECOND_NS;
+/// A cell session closes once this few participants, or fewer, are transmitting...
+const CLOSE_AT_PARTICIPANTS: usize = 2;
+/// ...for this long (Decided 1 January 2027).
+const CLOSE_AFTER_NS: u64 = 60 * SECOND_NS;
+/// A sponsor repeats its sponsorship once a second for this long, then gives up.
+const SPONSOR_FOR_NS: u64 = 10 * SECOND_NS;
 
 /// Where this device stands in the session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -263,6 +274,27 @@ pub struct Session {
     next_catchup_request_ns: u64,
     /// Holds every item the barrier listed: the marker controls are unlocked.
     markers_ready: bool,
+
+    // The lobby, and the cell session it starts.
+    /// Lobby: how many members each member says it hears, by roster index.
+    hears: BTreeMap<i32, u32>,
+    /// Lobby: the members whose summaries this device has heard.
+    lobby_heard: BTreeSet<i32>,
+    /// Lobby: this member heard the cell session under way, so it missed the start record
+    /// and asks for it.
+    missed_start: bool,
+    /// The record that started the cell session, as sent, to relay to a device that lacks it.
+    start_wire: Option<Arc<Vec<u8>>>,
+    /// How a cell session started from a lobby admits late joiners. None in a session
+    /// with a preset roster, where `admit_join` admits by hand.
+    policy: Option<AdmissionPolicy>,
+    /// Candidates this member sponsors: when to send next, and when to give up.
+    sponsoring: BTreeMap<String, (u64, u64)>,
+    /// When each member's avatar state was last heard, by roster index.
+    last_heard: BTreeMap<i32, u64>,
+    /// Since when too few participants have been transmitting, and the seconds left that
+    /// the application was last told.
+    quiet_since: Option<(u64, u32)>,
 }
 
 /// A uid's eight hex digits as a number.
@@ -293,6 +325,14 @@ impl Session {
         session
     }
 
+    /// The same, as a lobby (HICD 4.12): the party leader gathers members, and inputs and
+    /// markers wait for its `start_match`. A member learns the phase from the record.
+    pub fn lobby(config: SessionConfig, utc_base_us: i64) -> Session {
+        let mut session = Session::new(config, utc_base_us);
+        session.phase = Phase::Lobby;
+        session
+    }
+
     // ------------------------------------------------------------------------- what the caller reads
 
     /// The log notes made since the last call, oldest first.
@@ -320,6 +360,23 @@ impl Session {
     /// The marker controls are unlocked (HICD `on_markers_ready`).
     pub fn markers_ready(&self) -> bool {
         self.ready() && self.markers_ready
+    }
+
+    /// The session is still a lobby: no inputs and no markers until `start_match`.
+    pub fn in_lobby(&self) -> bool {
+        self.phase == Phase::Lobby
+    }
+
+    /// The roster index of a present member, by its identifier.
+    pub fn roster_index(&self, uid: u32) -> Option<i32> {
+        let uid = format!("{uid:08x}");
+        let index = self.roster.iter().position(|member| *member == uid)?;
+        (!self.departed.contains(&(index as u32))).then_some(index as i32)
+    }
+
+    /// The admission policy of a cell session started from a lobby.
+    pub fn admission_policy(&self) -> Option<AdmissionPolicy> {
+        self.policy
     }
 
     /// Left on purpose: the caller sends this device's own track with stale before start.
@@ -416,6 +473,21 @@ impl Session {
 
     /// Tells the application the roster as it now stands (HICD `on_roster_changed`).
     fn roster_changed(&mut self) {
+        // A candidate that is now present no longer awaits an answer or a sponsor.
+        let present = |uid: &String| {
+            let index = self.roster.iter().position(|member| member == uid);
+            index.is_some_and(|index| !self.departed.contains(&(index as u32)))
+        };
+        let answered: Vec<String> = self
+            .pending_joins
+            .iter()
+            .filter(|u| present(u))
+            .cloned()
+            .collect();
+        for uid in answered {
+            self.pending_joins.remove(&uid);
+            self.sponsoring.remove(&uid);
+        }
         let entry = |(index, uid): (usize, &String)| RosterEntry {
             index: MemberIndex(index as u32),
             uid: Uid(parse_uid(uid).unwrap_or(0)),
@@ -429,8 +501,9 @@ impl Session {
 
     // ------------------------------------------------------------------------- the leader
 
-    /// The record as it now stands, to send urgently.
-    fn record_out(&mut self, t_ns: u64) -> Outgoing {
+    /// The record as it now stands, to send urgently. `start` marks the record that ends a
+    /// lobby and starts a cell session, and names its admission policy.
+    fn record_out(&mut self, start: Option<AdmissionPolicy>, t_ns: u64) -> Outgoing {
         let present = self.present_mask().count_ones();
         let (revision, epoch) = (self.revision as i64, i64::from(self.epoch));
         self.note("record_sent", revision, epoch, i64::from(present));
@@ -445,6 +518,7 @@ impl Session {
             marker_cap: self.config.marker_cap as u32,
             roster: self.roster.clone(),
             departed: self.departed.iter().copied().collect(),
+            start: start.map(AdmissionPolicy::code),
             time_us: self.utc(t_ns),
         });
         Outgoing::new(&record, Class::Urgent, kind::RECORD, revision)
@@ -462,7 +536,7 @@ impl Session {
         self.revision += 1;
         self.epoch += 1;
         self.note(what, index as i64, i64::from(self.epoch), 0);
-        out.push(self.record_out(t_ns));
+        out.push(self.record_out(None, t_ns));
         self.roster_changed();
     }
 
@@ -482,7 +556,8 @@ impl Session {
     }
 
     /// A join request heard by the leader. A present member that asks again missed the record
-    /// and gets it resent; anyone else waits for the leader's `admit_join`.
+    /// and gets it resent. Anyone else waits for the leader's `admit_join`, or, in a cell
+    /// session started from a lobby, is answered by the admission policy.
     fn on_join(&mut self, request: JoinRequest, t_ns: u64, out: &mut Vec<Outgoing>) {
         if self.phase == Phase::Closed {
             return;
@@ -501,21 +576,88 @@ impl Session {
             request.candidate
         };
         let known = self.roster.iter().position(|uid| *uid == candidate_uid);
+        let last = self.record_resent.get(&candidate_uid).copied();
         if known.is_some_and(|index| !self.departed.contains(&(index as u32))) {
             // A device still asking was not admitted when its catch-up ran, so it set those
             // frames aside: resend the record, at most twice a second, and run the catch-up
-            // again.
-            let last = self.record_resent.get(&candidate_uid).copied();
+            // again. A member that slept through the start of a cell session needs the
+            // start record first.
             if last.is_none_or(|last| t_ns >= last + RECORD_RESEND_HOLDOFF_NS) {
                 self.record_resent.insert(candidate_uid, t_ns);
                 if self.succession.is_some() {
+                    out.extend(self.start_out());
                     self.repair_join(t_ns, out);
                 } else {
-                    out.push(self.record_out(t_ns));
+                    out.push(self.record_out(None, t_ns));
                 }
                 self.start_catchup(t_ns);
             }
-        } else if self.pending_joins.insert(candidate_uid) {
+            return;
+        }
+        let Some(policy) = self.policy else {
+            // A preset roster, or a single group: the leader's `admit_join` answers.
+            if request.sponsor.is_none() && self.pending_joins.insert(candidate_uid) {
+                let candidate = Uid(candidate);
+                self.indications.push(Indication::JoinRequest { candidate });
+            }
+            return;
+        };
+        // A cell session started from a lobby. An outsider cannot follow the vote without
+        // the record that started it, so it gets that first.
+        if last.is_none_or(|last| t_ns >= last + START_RESEND_HOLDOFF_NS) {
+            self.record_resent.insert(candidate_uid.clone(), t_ns);
+            out.extend(self.start_out());
+        }
+        // Then the policy: a returning member always; a newcomer if the session is open,
+        // or if a member sponsors it. A sponsorship names the candidate on a member's word.
+        let admit = match policy {
+            _ if known.is_some() => true,
+            AdmissionPolicy::Open => true,
+            AdmissionPolicy::Sponsored => request.sponsor.is_some(),
+            AdmissionPolicy::Closed => false,
+        };
+        if !admit {
+            if policy == AdmissionPolicy::Sponsored && self.pending_joins.insert(candidate_uid) {
+                let candidate = Uid(candidate);
+                self.indications.push(Indication::JoinRequest { candidate });
+            }
+            return;
+        }
+        // One record change at a time, and never past the capacity; the candidate asks
+        // again each second, so a request that finds the writer busy is not lost.
+        let room = self.present_mask().count_ones() < self.config.capacity;
+        if room && !self.authority_pending() {
+            let index = known.unwrap_or(self.roster.len());
+            let _ = self.queue_admission(candidate, index, t_ns, out);
+        }
+    }
+
+    /// The record that started this cell session, to relay once.
+    fn start_out(&self) -> Option<Outgoing> {
+        self.start_wire.clone().map(|wire| Outgoing {
+            wire,
+            class: Class::Control,
+            kind: kind::RECORD,
+            sequence: 1,
+        })
+    }
+
+    /// A join request heard by a member that is not the writer. Under the sponsored policy
+    /// it tells the application once, so the person beside the newcomer can sponsor it.
+    fn on_join_heard(&mut self, request: JoinRequest) {
+        let capable = request.tak_version >= 1 && request.extensions.contains(&AR_EXTENSION_ID);
+        let sponsored = self.policy == Some(AdmissionPolicy::Sponsored);
+        let (true, true, None, Some(candidate)) = (
+            capable && self.ready(),
+            sponsored,
+            &request.sponsor,
+            parse_uid(&request.candidate),
+        ) else {
+            return;
+        };
+        let uid = format!("{candidate:08x}");
+        // A returning member needs no sponsor, and a present one is not a candidate.
+        if !self.roster.contains(&uid) && self.pending_joins.insert(uid) {
             let candidate = Uid(candidate);
             self.indications.push(Indication::JoinRequest { candidate });
         }
@@ -705,15 +847,23 @@ impl Session {
             return;
         }
         match draft {
+            // A lobby member that hears the vote under way missed the record that started
+            // the cell session: it asks for it (see `tick`).
+            Draft::Authority(_) if self.succession.is_none() => {
+                self.missed_start = self.phase == Phase::Lobby && self.index().is_some();
+            }
             Draft::Authority(m) => self.on_authority(m, t_ns, out),
             // With succession the record travels only in commits; a plain record could
-            // let a returning founder reclaim the session, so it is rejected.
-            Draft::Record(_) if self.succession.is_some() => self.counters.records_rejected += 1,
-            Draft::Record(record) => self.apply_record(record, t_ns),
-            Draft::Join(request) if self.config.leader && request.candidate != self.config.uid => {
-                self.on_join(request, t_ns, out)
+            // let a returning founder reclaim the session, so it is rejected. The start
+            // record heard again is a relay for someone else.
+            Draft::Record(record) if self.succession.is_some() => {
+                self.counters.records_rejected += u64::from(record.start.is_none());
             }
-            Draft::Join(_) => {}
+            Draft::Record(record) if record.start.is_some() => self.apply_start(record, wire, t_ns),
+            Draft::Record(record) => self.apply_record(record, t_ns),
+            Draft::Join(request) if request.candidate == self.config.uid => {}
+            Draft::Join(request) if self.config.leader => self.on_join(request, t_ns, out),
+            Draft::Join(request) => self.on_join_heard(request),
             // With succession, a barrier counts only from the current writer at the
             // current revision.
             Draft::Barrier(ref b)
@@ -763,6 +913,73 @@ impl Session {
         if self.epoch != epoch_before && self.index().is_some() {
             self.roster_changed();
         }
+    }
+
+    /// The record that ends a lobby and starts a cell session, from the party leader. A
+    /// lobby member takes its seat; a candidate learns the session it is asking to join.
+    fn apply_start(&mut self, record: SessionRecord, wire: &[u8], t_ns: u64) {
+        let leader = self.leader_uid.get_or_insert_with(|| record.leader.clone());
+        let seats: BTreeSet<u32> = record.roster.iter().filter_map(|u| parse_uid(u)).collect();
+        let policy = record.start.and_then(AdmissionPolicy::from_code);
+        // From the leader this device knows; every seat a distinct well-formed identifier;
+        // a legal size; a known policy; and this device well-formed too.
+        let sound = *leader == record.leader
+            && seats.len() == record.roster.len()
+            && CELL_PLAYERS.contains(&(seats.len() as u32))
+            && CELL_PLAYERS.contains(&record.capacity)
+            && parse_uid(&self.config.uid).is_some();
+        let (true, Some(policy)) = (sound, policy) else {
+            self.counters.records_rejected += 1;
+            return;
+        };
+        let wire = Arc::new(wire.to_vec());
+        self.begin_cell(record.roster, policy, record.capacity, wire, t_ns);
+    }
+
+    /// Turns this device's lobby into a cell session: the roster becomes the seat order,
+    /// the vote starts with seat 0 as writer, and no person leads from here on. The lobby
+    /// held no markers, so a seated member is ready at once.
+    fn begin_cell(
+        &mut self,
+        roster: Vec<String>,
+        policy: AdmissionPolicy,
+        capacity: u32,
+        wire: Arc<Vec<u8>>,
+        t_ns: u64,
+    ) {
+        let ids: Vec<u32> = roster.iter().filter_map(|uid| parse_uid(uid)).collect();
+        let me = parse_uid(&self.config.uid).unwrap_or(0);
+        self.config.uid = format!("{me:08x}");
+        self.config.capacity = capacity;
+        self.config.leader = ids[0] == me;
+        self.roster = ids.iter().map(|id| format!("{id:08x}")).collect();
+        self.departed.clear();
+        self.leader_uid = Some(self.roster[0].clone());
+        self.revision = 1;
+        self.epoch = 1;
+        self.phase = Phase::Match;
+        self.lane.clear();
+        self.pending_joins.clear();
+        self.record_resent.clear();
+        self.hears.clear();
+        self.lobby_heard.clear();
+        self.last_heard.clear();
+        self.quiet_since = None;
+        self.missed_start = false;
+        self.policy = Some(policy);
+        self.start_wire = Some(wire);
+        self.succession = Some(succession::Succession::new(ids.clone(), t_ns));
+        let seat = ids.iter().position(|id| *id == me);
+        self.my_index = seat.map(|seat| seat as i32);
+        if let Some(seat) = seat {
+            self.state = State::Ready;
+            self.markers_ready = true;
+            self.note("match_started", seat as i64, ids.len() as i64, 0);
+            self.roster_changed();
+        }
+        let leader = Uid(ids[0]);
+        self.indications
+            .push(Indication::LeadershipChanged { leader });
     }
 
     /// This device was admitted at `index`, by a record or by a committed revision.
@@ -830,9 +1047,134 @@ impl Session {
         if self.state == State::Admitted && epoch >= self.admitted_epoch {
             self.heard_at_epoch.insert(sender);
         }
+        if self.phase == Phase::Lobby {
+            self.lobby_heard.insert(sender);
+        }
+    }
+
+    /// Lobby: a member reports how many members it hears. The library seats the members
+    /// by this count at `start_match`.
+    pub fn on_hearing(&mut self, sender: i32, hears: u32) {
+        if self.phase == Phase::Lobby {
+            self.hears.insert(sender, hears);
+        }
+    }
+
+    /// A member's avatar state was heard: it is transmitting. A cell session closes itself
+    /// when too few are (see `close_tick`).
+    pub fn heard_member(&mut self, sender: i32, t_ns: u64) {
+        self.last_heard.insert(sender, t_ns);
     }
 
     // ------------------------------------------------------------------------- calls (HICD)
+
+    /// HICD 4.2 `start_match`. The party leader ends the lobby. A single group keeps its
+    /// leader and roster. A cell session seats the present members by how many members each
+    /// hears (ties to the lower identifier), sends that roster as the last fixed-leader
+    /// record, and starts the vote from it.
+    pub fn start_match(
+        &mut self,
+        profile: Profile,
+        policy: AdmissionPolicy,
+        t_ns: u64,
+        out: &mut Vec<Outgoing>,
+    ) -> Result<(), Refusal> {
+        if !self.config.leader {
+            return Err(Refusal::NotLeader);
+        }
+        match self.phase {
+            Phase::Closed => return Err(Refusal::SessionClosed),
+            Phase::Match => return Err(Refusal::TooLate),
+            Phase::Lobby => {}
+        }
+        // Too many for the profile is a full roster; too few has no code of its own yet
+        // (HICD D-24), nor has a capacity or an identifier the profile cannot take.
+        let present: Vec<usize> = (0..self.roster.len())
+            .filter(|index| !self.departed.contains(&(*index as u32)))
+            .collect();
+        let players = match profile {
+            Profile::SingleGroup => GROUP_PLAYERS,
+            Profile::Cell => CELL_PLAYERS,
+        };
+        if present.len() as u32 > *players.end() {
+            return Err(Refusal::RosterFull);
+        }
+        if !players.contains(&(present.len() as u32)) {
+            return Err(Refusal::Capability);
+        }
+        self.revision += 1;
+        if profile == Profile::SingleGroup {
+            self.phase = Phase::Match;
+            out.push(self.record_out(None, t_ns));
+            self.note("match_started", 0, present.len() as i64, 1);
+            return Ok(());
+        }
+        // Each member's count is the one it reported; the party leader's is its own.
+        let mut seats = Vec::new();
+        for index in present {
+            let Some(uid) = parse_uid(&self.roster[index]) else {
+                self.revision -= 1;
+                return Err(Refusal::Capability);
+            };
+            let hears = match Some(index as i32) == self.my_index {
+                true => self.lobby_heard.len() as u32,
+                false => self.hears.get(&(index as i32)).copied().unwrap_or(0),
+            };
+            seats.push((std::cmp::Reverse(hears), uid));
+        }
+        if !CELL_PLAYERS.contains(&self.config.capacity) {
+            self.revision -= 1;
+            return Err(Refusal::Capability);
+        }
+        seats.sort();
+        self.roster = seats.iter().map(|(_, uid)| format!("{uid:08x}")).collect();
+        self.departed.clear();
+        self.epoch += 1;
+        self.phase = Phase::Match;
+        let frame = self.record_out(Some(policy), t_ns);
+        let (roster, capacity) = (self.roster.clone(), self.config.capacity);
+        self.begin_cell(roster, policy, capacity, frame.wire.clone(), t_ns);
+        out.push(frame);
+        Ok(())
+    }
+
+    /// HICD 4.13 `sponsor_join`. A present member vouches for a candidate whose request
+    /// its device heard; the writer's device then proposes the admission. Sponsored policy.
+    pub fn sponsor_join(
+        &mut self,
+        candidate: Uid,
+        t_ns: u64,
+        out: &mut Vec<Outgoing>,
+    ) -> Result<(), Refusal> {
+        if self.index().is_none() {
+            return Err(Refusal::NotMember);
+        }
+        if self.phase == Phase::Closed {
+            return Err(Refusal::SessionClosed);
+        }
+        if !self.ready() {
+            return Err(Refusal::NotReady);
+        }
+        // No code yet says that the policy forbids the act, or that the candidate never
+        // asked (HICD D-24).
+        let uid = format!("{:08x}", candidate.0);
+        let sponsored = self.policy == Some(AdmissionPolicy::Sponsored);
+        if !sponsored || !self.pending_joins.contains(&uid) {
+            return Err(Refusal::Capability);
+        }
+        if self.present_mask().count_ones() >= self.config.capacity {
+            return Err(Refusal::RosterFull);
+        }
+        if self.config.leader {
+            // The writer sponsors in person: it proposes the admission itself.
+            let index = self.roster.len();
+            self.queue_admission(candidate.0, index, t_ns, out)?;
+            self.pending_joins.remove(&uid);
+        } else {
+            self.sponsoring.insert(uid, (t_ns, t_ns + SPONSOR_FOR_NS));
+        }
+        Ok(())
+    }
 
     /// HICD 5.1 `request_join`. Starts asking the leader for admission, once a second until
     /// answered. A device that left asks again and is readmitted at its old index. A device
@@ -886,7 +1228,7 @@ impl Session {
         }
         self.phase = Phase::Closed;
         self.revision += 1;
-        out.push(self.record_out(t_ns));
+        out.push(self.record_out(None, t_ns));
         self.note("close_sent", self.revision as i64, 0, 0);
         self.state = State::Closed;
         self.indications
@@ -899,7 +1241,7 @@ impl Session {
     pub fn may_place(&self) -> Result<(), Refusal> {
         if self.index().is_none() {
             Err(Refusal::NotMember)
-        } else if !self.markers_ready() {
+        } else if !self.markers_ready() || self.in_lobby() {
             Err(Refusal::NotReady)
         } else if self.retained_count() >= self.config.marker_cap {
             Err(Refusal::MarkerCap)
@@ -925,7 +1267,7 @@ impl Session {
         let Some(deleter) = self.index() else {
             return Err(Refusal::NotMember);
         };
-        if !self.markers_ready() {
+        if !self.markers_ready() || self.in_lobby() {
             return Err(Refusal::NotReady);
         }
         if !self.markers.contains_key(&target) {
@@ -953,6 +1295,13 @@ impl Session {
         if self.succession.is_some() {
             self.authority_tick(t_ns, out);
         }
+        self.close_tick(t_ns);
+        self.sponsor_tick(t_ns, out);
+        if self.missed_start && t_ns >= self.next_join_ns {
+            // Asking to join again is how a present member says it lacks the record.
+            out.push(self.join_out(None, t_ns));
+            self.next_join_ns = t_ns + JOIN_RETRY_NS;
+        }
         match self.state {
             // A leader with no one admitted yet announces the session once a second.
             State::Ready if self.config.leader => {
@@ -962,7 +1311,7 @@ impl Session {
                     && self.counters.admissions == 0;
                 if alone && last.is_none_or(|last| t_ns >= last + JOIN_RETRY_NS) {
                     self.record_resent.insert(String::new(), t_ns);
-                    out.push(self.record_out(t_ns));
+                    out.push(self.record_out(None, t_ns));
                 }
             }
             State::Candidate if t_ns >= self.next_join_ns => self.join_tick(t_ns, out),
@@ -977,16 +1326,65 @@ impl Session {
         }
     }
 
-    /// The candidate asks to join, and notes it when the leader has not answered for long.
-    fn join_tick(&mut self, t_ns: u64, out: &mut Vec<Outgoing>) {
+    /// A join request: this device's own, or, with `sponsored`, a member's sponsorship of
+    /// that candidate.
+    fn join_out(&self, sponsored: Option<&str>, t_ns: u64) -> Outgoing {
         let request = Draft::Join(JoinRequest {
             session: self.config.session,
-            candidate: self.config.uid.clone(),
+            candidate: sponsored.unwrap_or(&self.config.uid).to_string(),
             tak_version: 1,
             extensions: vec![AR_EXTENSION_ID],
+            sponsor: sponsored.map(|_| self.config.uid.clone()),
             time_us: self.utc(t_ns),
         });
-        out.push(Outgoing::new(&request, Class::Control, kind::JOIN, 0));
+        Outgoing::new(&request, Class::Control, kind::JOIN, 0)
+    }
+
+    /// A sponsor repeats its sponsorship once a second until the candidate is admitted
+    /// (`roster_changed` then drops it) or the sponsor gives up.
+    fn sponsor_tick(&mut self, t_ns: u64, out: &mut Vec<Outgoing>) {
+        self.sponsoring.retain(|_, (_, until)| t_ns < *until);
+        let due = |(uid, (next, _)): (&String, &(u64, u64))| (t_ns >= *next).then(|| uid.clone());
+        for uid in self.sponsoring.iter().filter_map(due).collect::<Vec<_>>() {
+            out.push(self.join_out(Some(&uid), t_ns));
+            self.sponsoring.get_mut(&uid).unwrap().0 = t_ns + JOIN_RETRY_NS;
+        }
+    }
+
+    /// A cell session started from a lobby closes itself on each device once two or fewer
+    /// participants, this device among them, have been transmitting for 60 s. Nobody votes
+    /// it: two cannot. Each second of the wait tells the application the seconds left.
+    fn close_tick(&mut self, t_ns: u64) {
+        if self.start_wire.is_none() || !self.ready() {
+            return;
+        }
+        let heard = |last: &&u64| t_ns.saturating_sub(**last) < TRANSMITTING_NS;
+        if 1 + self.last_heard.values().filter(heard).count() > CLOSE_AT_PARTICIPANTS {
+            self.quiet_since = None;
+            return;
+        }
+        let (since, told) = self.quiet_since.unwrap_or((t_ns, u32::MAX));
+        let waited = t_ns - since;
+        if waited >= CLOSE_AFTER_NS {
+            self.phase = Phase::Closed;
+            self.state = State::Closed;
+            self.lane.clear();
+            self.note("closed_quiet", (waited / SECOND_NS) as i64, 0, 0);
+            self.indications
+                .push(Indication::SessionDissolved(Dissolved::Lost));
+            return;
+        }
+        let seconds_left = (CLOSE_AFTER_NS - waited).div_ceil(SECOND_NS) as u32;
+        if seconds_left != told {
+            self.indications
+                .push(Indication::SessionCountdown { seconds_left });
+        }
+        self.quiet_since = Some((since, seconds_left));
+    }
+
+    /// The candidate asks to join, and notes it when the leader has not answered for long.
+    fn join_tick(&mut self, t_ns: u64, out: &mut Vec<Outgoing>) {
+        out.push(self.join_out(None, t_ns));
         let waited = t_ns - *self.first_join_ns.get_or_insert(t_ns);
         if waited > LEADER_ABSENT_NS && waited % LEADER_ABSENT_NS < JOIN_RETRY_NS {
             self.note("leader_absent", (waited / 1_000_000) as i64, 0, 0);
@@ -1388,6 +1786,7 @@ mod tests {
                 candidate: format!("{uid:08x}"),
                 tak_version: 1,
                 extensions: vec![AR_EXTENSION_ID],
+                sponsor: None,
                 time_us: 0,
             });
             leader.on_draft(request, b"", 0, &mut Vec::new());

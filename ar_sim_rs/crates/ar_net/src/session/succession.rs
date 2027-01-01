@@ -131,7 +131,7 @@ impl Succession {
     }
 
     /// The state every peer starts from: revision 1, with the founder as writer.
-    fn new(roster: Vec<u32>, now: u64) -> Self {
+    pub(super) fn new(roster: Vec<u32>, now: u64) -> Self {
         Self {
             committed: Decision {
                 // The first term: ballot number 1, owned by index 0, the founder.

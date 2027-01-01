@@ -167,6 +167,33 @@ pub enum AdmissionPolicy {
     Open,
 }
 
+impl AdmissionPolicy {
+    /// The policy's letter in the record that starts a cell session.
+    pub fn code(self) -> char {
+        match self {
+            AdmissionPolicy::Closed => 'c',
+            AdmissionPolicy::Sponsored => 's',
+            AdmissionPolicy::Open => 'o',
+        }
+    }
+
+    /// The policy a letter names.
+    pub fn from_code(code: char) -> Option<Self> {
+        [Self::Closed, Self::Sponsored, Self::Open]
+            .into_iter()
+            .find(|policy| policy.code() == code)
+    }
+}
+
+/// Which session a lobby becomes at `start_match` (HICD 4.11, Decided 1 January 2027).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    /// `GROUP_PLAYERS` in one group; the party leader stays leader for the session's life.
+    SingleGroup,
+    /// `CELL_PLAYERS` in cells; no person leads, and the voters replace the writer.
+    Cell,
+}
+
 /// What the display does with a member's avatar (`on_member_freshness`; display only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Freshness {
@@ -296,9 +323,9 @@ pub trait Calls {
     /// group; cell 0 not built. Not yet enforced: the session takes its capacity from its config.
     fn create_session(&mut self, end_time: UtcMicros, capacity: u32) -> Result<SessionId, Refusal>;
 
-    /// 4.2, 4.12. The party leader ends the lobby and names the policy for later joins.
-    /// Not built: a session starts in the match phase today.
-    fn start_match(&mut self, policy: AdmissionPolicy) -> Result<(), Refusal>;
+    /// 4.2, 4.12. The party leader ends the lobby, choosing the profile and, for a cell
+    /// session, the policy for later joins. Built as `Session::start_match`.
+    fn start_match(&mut self, profile: Profile, policy: AdmissionPolicy) -> Result<(), Refusal>;
 
     /// 4.3. With no cell named, the lowest-numbered cell with room. Built as
     /// `Session::admit_join`, without cells: the only cell is 0.
@@ -354,7 +381,8 @@ pub trait Calls {
     fn request_cell_change(&mut self, cell: CellId) -> Result<(), Refusal>;
 
     /// 4.13. Any present member vouches for a candidate that has asked to join; the
-    /// writer's device then admits it. Cell profile, sponsored policy. Not built.
+    /// writer's device then admits it. Cell profile, sponsored policy. Built as
+    /// `Session::sponsor_join`.
     fn sponsor_join(&mut self, candidate: Uid) -> Result<(), Refusal>;
 }
 

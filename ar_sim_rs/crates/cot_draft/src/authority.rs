@@ -108,6 +108,9 @@ pub enum Action {
     Installed,
     /// A device that can never vote asks for the session's state in place of its history.
     Fetch,
+    /// The same device lacks some `Items` messages of the snapshot at this message's
+    /// revision and ballot: bit n - 1 set asks for part n again.
+    Refetch(u64),
     /// The writer's answer: the latest commit, as `Commit` carries it, and how many
     /// `Items` messages hold the marker map at that revision.
     State {
@@ -239,6 +242,7 @@ impl Action {
             Self::Install(d) => format!("n:{}", d.detail()),
             Self::Present => "i".into(),
             Self::Fetch => "f".into(),
+            Self::Refetch(parts) => format!("g:{parts}"),
             Self::State {
                 voters,
                 parts,
@@ -282,6 +286,7 @@ impl Action {
                         Ok(Self::Current(number(serial, "heartbeat serial")?, tokens))
                     }
                     "o" => Ok(Self::Request(tail.parse()?)),
+                    "g" => Ok(Self::Refetch(number(tail, "parts")?)),
                     "t" => {
                         let mut fields = tail.splitn(3, ':');
                         let mut next = || fields.next().ok_or_else(invalid);
@@ -393,6 +398,7 @@ mod tests {
             Action::Install(d.clone()),
             Action::Installed,
             Action::Fetch,
+            Action::Refetch((1 << 49) | 5),
             Action::State {
                 voters: (1 << 63) | 6,
                 parts: 50,

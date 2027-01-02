@@ -47,6 +47,11 @@ impl Succession {
         if !self.member(op.actor as usize) || op.item.sequence <= 0 {
             return false;
         }
+        // Without the map a device cannot check an edit against it: it takes the voters'
+        // word, as it does for the commit that carries the edit.
+        if self.map_withheld {
+            return true;
+        }
         match op.point {
             Some(_) => {
                 op.item.owner == i32::from(op.actor)
@@ -85,10 +90,15 @@ impl Session {
                 s.objects.as_ref().is_some_and(|o| o.challenge.is_none())
                     && !s.sync_after_restart
                     && !s.recover_writer
+                    && !s.map_withheld
             })
     }
 
     pub(in crate::session) fn objects_ready(&mut self) {
+        if self.succession.as_ref().is_some_and(|s| s.map_withheld) {
+            return;
+        }
+        self.map_confirmed();
         if let Some(o) = self.succession.as_mut().and_then(|s| s.objects.as_mut()) {
             o.challenge = None;
             if !o.announced {

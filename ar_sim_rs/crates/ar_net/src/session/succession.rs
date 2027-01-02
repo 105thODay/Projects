@@ -67,6 +67,12 @@ pub(super) struct Succession {
     snapshot: Option<snapshot::Snapshot>,
     next_fetch: u64,
     next_state: u64,
+    next_header: u64,
+    next_parts: u64,
+    // This device has no seat yet, so it holds no marker map: only an admitted member may
+    // receive or keep one (Decided 2 January 2027). It follows the vote without the map.
+    map_withheld: bool,
+    first_fetch: Option<u64>,
 }
 
 fn owner(ballot: u64) -> usize {
@@ -95,6 +101,10 @@ impl Succession {
             snapshot: None,
             next_fetch: 0,
             next_state: 0,
+            next_header: 0,
+            next_parts: 0,
+            map_withheld: false,
+            first_fetch: None,
             committed: Decision {
                 edit: None,
                 seats: VOTERS,
@@ -671,7 +681,9 @@ impl Session {
             .filter(|i| value.departed & (1 << i) != 0)
             .collect();
         self.epoch = value.epoch;
-        if let Some(op) = value.edit {
+        // A device with no seat follows the vote but keeps no marker map.
+        let withheld = self.succession.as_ref().unwrap().map_withheld;
+        if let (Some(op), false) = (value.edit, withheld) {
             self.learn_edit(op);
         }
         if value.closed || value.epoch != old.epoch {
@@ -749,6 +761,7 @@ impl Session {
     }
 
     pub(super) fn authority_tick(&mut self, now: u64, out: &mut Vec<Outgoing>) {
+        self.snapshot_tick(now, out);
         if !self.ready() || self.storage_error.is_some() {
             return;
         }
@@ -879,6 +892,8 @@ impl Session {
             // A writer that joined by snapshot holds no revision older than it.
             let relays = self.config.leader || self.my_index.is_some_and(|i| s.voter(i as usize));
             if let (true, true, Some((b, v, d))) = (now >= s.next_replay, relays, s.replay(seen)) {
+                self.counters.revisions_replayed += 1;
+                let s = self.succession.as_mut().unwrap();
                 s.next_replay = now.saturating_add(50 * MS);
                 self.emit(
                     seen + 1,
@@ -899,8 +914,8 @@ impl Session {
         if m.action == Action::Sync {
             return;
         }
-        if m.action == Action::Fetch {
-            return self.send_snapshot(now, out);
+        if matches!(m.action, Action::Fetch | Action::Refetch(_)) {
+            return self.send_snapshot(m, now, out);
         }
         if matches!(m.action, Action::State { .. } | Action::Items(..)) {
             return self.on_snapshot(m, now);

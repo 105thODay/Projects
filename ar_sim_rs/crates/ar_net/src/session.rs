@@ -159,6 +159,7 @@ pub struct SessionConfig {
 
 /// A frame the session wants sent. An urgent frame goes out on three consecutive send
 /// opportunities; any other goes out once.
+#[derive(Clone)]
 pub struct Outgoing {
     /// The encoded datagram payload, shared so a relayed item is not copied.
     pub wire: Arc<Vec<u8>>,
@@ -215,6 +216,18 @@ pub struct Counters {
     pub records_rejected: u64,
     /// Creates heard for a marker already deleted, and so ignored.
     pub creates_after_tombstone: u64,
+    /// Snapshots (ICD 16.7): fetches this device sent, whole or for missing parts; headers
+    /// and marker-map parts it sent as writer; snapshots it installed; assemblies it
+    /// dropped as stale or oversized; and revisions it replayed to a device behind.
+    pub snapshot_fetches: u64,
+    pub snapshot_refetches: u64,
+    pub snapshot_headers_sent: u64,
+    pub snapshot_parts_sent: u64,
+    pub snapshots_installed: u64,
+    pub snapshots_dropped: u64,
+    pub revisions_replayed: u64,
+    /// From this device's first fetch to its marker map confirmed, nanoseconds; 0 until then.
+    pub map_wait_ns: u64,
 }
 
 /// One device's view of one session. The fields fall in five groups: what the caller reads,

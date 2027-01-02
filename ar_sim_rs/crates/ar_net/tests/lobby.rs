@@ -1,5 +1,6 @@
 //! The lobby, the start of a cell session, admission by policy, and the self-close
 //! (HICD 4.11 to 4.13). Real sessions exchange encoded frames; each step is 10 ms.
+use ar_net::api::ItemId;
 use ar_net::api::{
     AdmissionPolicy, CellMode, Dissolved, Indication, MarkerChange, Profile, Refusal, Uid,
 };
@@ -626,8 +627,18 @@ fn a_newcomer_takes_a_snapshot_and_skips_the_history() {
         .iter()
         .filter(|n| n.what == "snapshot_installed")
         .collect();
-    assert_eq!(installed.len(), 1);
-    assert_eq!(installed[0].b, 40, "items in the snapshot");
+    // Two installs: the commit alone while a candidate, then the map once it has a seat.
+    assert_eq!(installed.len(), 2);
+    assert_eq!(
+        (installed[0].b, installed[0].c),
+        (0, 0),
+        "no map for a candidate"
+    );
+    assert_eq!(
+        (installed[1].b, installed[1].c),
+        (40, 1),
+        "the map for a member"
+    );
     assert!(
         !notes.iter().any(|n| n.what == "marker_committed"),
         "no edit was replayed"
@@ -695,4 +706,231 @@ fn a_volatile_newcomer_skips_the_history_too() {
         net.run(&[0, 1, 2, 3, 4, 5, 6], 1500);
     }
     assert_eq!(net.peers[0].summary()["revision"], 41);
+}
+
+/// A shared-objects session of seven under `policy` with `markers` points placed, far
+/// enough apart that the map needs two `Items` messages at 48.
+fn mapped(name: &str, policy: AdmissionPolicy, markers: usize) -> Net {
+    let mut net = Net::shared(name, 7);
+    net.start(Profile::Cell, policy).unwrap();
+    let everyone = net.all();
+    net.run(&everyone, 300);
+    for n in 0..markers {
+        let at = point(1_000_000 * n as i32);
+        net.peers[n % 7].request_marker(at).unwrap();
+        net.run(&everyone, 500);
+    }
+    assert_eq!(net.peers[0].shared_snapshot().unwrap().len(), markers);
+    net
+}
+
+/// The digest of a device that holds no marker at all.
+fn empty_digest() -> String {
+    let net = mapped("empty", AdmissionPolicy::Closed, 0);
+    net.peers[0].summary()["retained_digest"].to_string()
+}
+
+fn is_items(draft: &Draft) -> Option<u8> {
+    match draft {
+        Draft::Authority(m) => match &m.action {
+            cot_draft::authority::Action::Items(part, _) => Some(*part),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[test]
+fn a_candidate_without_a_seat_receives_and_keeps_no_marker_map() {
+    // Closed policy: the newcomer is never admitted.
+    let mut net = mapped("closed", AdmissionPolicy::Closed, 8);
+    let late = net.add();
+    let everyone = net.all();
+    net.run(&everyone, 4000);
+    assert!(!net.member(late));
+    // It follows the vote: it holds the roster and the writer, at the session's revision.
+    let (peer, writer) = (&net.peers[late], &net.peers[0]);
+    assert_eq!(peer.summary()["revision"], writer.summary()["revision"]);
+    assert_eq!(peer.leader(), writer.leader());
+    assert!(peer.counters.snapshots_installed >= 1);
+    // It was sent no part of the map, assembled none, keeps none and shows none.
+    let parts: u64 = net
+        .peers
+        .iter()
+        .map(|p| p.counters.snapshot_parts_sent)
+        .sum();
+    assert_eq!(parts, 0);
+    assert_eq!(
+        peer.summary()["retained_digest"].to_string(),
+        empty_digest()
+    );
+    assert_eq!(peer.shared_snapshot(), None);
+    // A marker placed while it waits reaches the members and not the candidate's store.
+    net.peers[2].request_marker(point(-5)).unwrap();
+    net.run(&everyone, 1500);
+    assert_eq!(net.peers[0].shared_snapshot().unwrap().len(), 9);
+    let peer = &net.peers[late];
+    assert_eq!(
+        peer.summary()["revision"],
+        net.peers[0].summary()["revision"]
+    );
+    assert_eq!(
+        peer.summary()["retained_digest"].to_string(),
+        empty_digest()
+    );
+}
+
+#[test]
+fn a_sponsored_candidate_gets_the_map_only_after_its_admission() {
+    let mut net = mapped("sponsored", AdmissionPolicy::Sponsored, 8);
+    let late = net.add();
+    let everyone = net.all();
+    net.run(&everyone, 3000);
+    assert!(!net.member(late));
+    assert_eq!(
+        net.peers[late].summary()["retained_digest"].to_string(),
+        empty_digest()
+    );
+    // A member sponsors it, late.
+    let mut out = Vec::new();
+    net.peers[3]
+        .sponsor_join(Uid(uid(late)), net.now, &mut out)
+        .unwrap();
+    net.queue.extend(out.into_iter().map(|frame| (3, frame)));
+    let waited = join_time(&mut net, late);
+    assert!(waited < 3000, "ready {waited} ms after the sponsorship");
+    assert_eq!(
+        net.peers[late].shared_snapshot(),
+        net.peers[0].shared_snapshot()
+    );
+    assert!(net.peers[late].counters.map_wait_ns > 0);
+}
+
+#[test]
+fn a_lost_duplicated_or_reordered_part_still_yields_the_whole_map() {
+    use std::cell::Cell;
+    let mut net = mapped("parts", AdmissionPolicy::Open, 48);
+    let late = net.add();
+    let everyone = net.all();
+    // The newcomer hears every part twice, the second copy a step late: duplicated and out
+    // of order.
+    let (dropped, bits, lost) = (Cell::new(false), Cell::new(0u64), Cell::new(true));
+    let mut replay: Vec<(usize, Outgoing)> = Vec::new();
+    let mut waited = 0;
+    while !(net.member(late) && net.peers[late].markers_ready()) && waited < 10_000 {
+        let again: Vec<(usize, Outgoing)> = net
+            .queue
+            .iter()
+            .filter(|(_, frame)| is_items(&cot_draft::decode(&frame.wire).unwrap()).is_some())
+            .map(|(from, frame)| (*from, frame.clone()))
+            .collect();
+        // Part 2 is lost, first copy and duplicate, until the newcomer asks for it.
+        lost.set(net.peers[late].counters.snapshot_refetches == 0);
+        net.step(&everyone, &|_, to, draft| {
+            let part = is_items(draft);
+            if to == late && part.is_some() {
+                bits.set(bits.get() + 1);
+            }
+            if to == late && part == Some(2) && lost.get() {
+                dropped.set(true);
+                return false;
+            }
+            true
+        });
+        net.queue.append(&mut replay);
+        replay = again;
+        waited += 10;
+    }
+    assert!(dropped.get());
+    assert!(waited < 2000, "ready after {waited} ms");
+    assert_eq!(
+        net.peers[late].shared_snapshot(),
+        net.peers[0].shared_snapshot()
+    );
+    // It asked for the one missing part, and the writer sent that part alone: two parts in
+    // the burst and one more.
+    assert_eq!(net.peers[late].counters.snapshot_refetches, 1);
+    let sent: u64 = net
+        .peers
+        .iter()
+        .map(|p| p.counters.snapshot_parts_sent)
+        .sum();
+    assert_eq!(sent, 3);
+    assert_eq!(net.peers[late].counters.snapshots_dropped, 0);
+}
+
+#[test]
+fn an_assembly_is_dropped_when_the_session_moves_on_or_the_writer_changes() {
+    use std::cell::Cell;
+    // Superseded: part 2 never arrives while the session commits another marker.
+    let mut net = mapped("superseded", AdmissionPolicy::Open, 48);
+    let late = net.add();
+    let everyone = net.all();
+    let blocked = Cell::new(true);
+    let mut placed = false;
+    for _ in 0..600 {
+        net.step(&everyone, &|_, to, draft| {
+            !(blocked.get() && to == late && is_items(draft) == Some(2))
+        });
+        if net.member(late) && !placed {
+            placed = true;
+            net.peers[1]
+                .request_tombstone(ItemId {
+                    owner: 1,
+                    sequence: 1,
+                })
+                .unwrap();
+        }
+        // Once the stale assembly is gone, let the parts through.
+        if net.peers[late].counters.snapshots_dropped > 0 {
+            blocked.set(false);
+        }
+    }
+    assert!(placed && net.peers[late].counters.snapshots_dropped >= 1);
+    assert!(net.peers[late].markers_ready());
+    assert_eq!(
+        net.peers[late].shared_snapshot(),
+        net.peers[0].shared_snapshot()
+    );
+    assert_eq!(
+        net.peers[0]
+            .shared_snapshot()
+            .unwrap()
+            .values()
+            .filter(|m| m.point.is_none())
+            .count(),
+        1
+    );
+
+    // Writer turnover: the writer falls silent with the newcomer's map half delivered.
+    let mut net = mapped("turnover", AdmissionPolicy::Open, 48);
+    let writer = (0..7).find(|id| net.peers[*id].is_leader()).unwrap();
+    let late = net.add();
+    let everyone = net.all();
+    let mut waited = 0;
+    while net.peers[late].counters.snapshot_refetches == 0 && waited < 5000 {
+        net.step(&everyone, &|_, to, draft| {
+            !(to == late && is_items(draft) == Some(2))
+        });
+        waited += 10;
+    }
+    assert!(net.member(late) && !net.peers[late].markers_ready());
+    let survivors: Vec<usize> = everyone
+        .iter()
+        .copied()
+        .filter(|id| *id != writer)
+        .collect();
+    net.run(&survivors, 6000);
+    let successor = survivors
+        .iter()
+        .copied()
+        .find(|id| net.peers[*id].is_leader())
+        .unwrap();
+    assert_ne!(successor, writer);
+    assert!(net.peers[late].markers_ready());
+    assert_eq!(
+        net.peers[late].shared_snapshot(),
+        net.peers[successor].shared_snapshot()
+    );
+    assert_eq!(net.peers[late].leader(), net.peers[successor].leader());
 }

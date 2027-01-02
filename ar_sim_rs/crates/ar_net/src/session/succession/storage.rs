@@ -674,6 +674,7 @@ impl Session {
             .ok_or_else(|| invalid("SessionConfig::uid is not eight hex digits"))?;
         s.rotation = Some(replacement::Rotation::new(cells, roster.len(), now));
         s.objects = Some(objects::Objects::new(marker_cap));
+        s.map_withheld = !roster.contains(&me);
         let identity = (
             self.config.session,
             me,

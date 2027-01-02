@@ -1,0 +1,12 @@
+channel seed=101 ppm=-100 events=100 late=10 repaired=10 dropped_frames=70 extra_copies=94 out_of_order=9 peak_bits=76144
+channel seed=101 ppm=100 events=100 late=10 repaired=10 dropped_frames=70 extra_copies=96 out_of_order=9 peak_bits=71568
+channel seed=202 ppm=-100 events=100 late=10 repaired=10 dropped_frames=76 extra_copies=91 out_of_order=9 peak_bits=77728
+channel seed=202 ppm=100 events=100 late=10 repaired=10 dropped_frames=77 extra_copies=90 out_of_order=9 peak_bits=71064
+channel seed=303 ppm=-100 events=100 late=10 repaired=10 dropped_frames=77 extra_copies=109 out_of_order=9 peak_bits=76144
+channel seed=303 ppm=100 events=100 late=10 repaired=10 dropped_frames=77 extra_copies=110 out_of_order=9 peak_bits=69984
+partition peers=8 split_ms=6000 heal_ms=366 peak_bits=53856
+partition peers=64 split_ms=6000 heal_ms=366 peak_bits=79112
+restart shift_us=-60000000 new=2 old_replays=0 duplicates=0
+restart shift_us=0 new=2 old_replays=0 duplicates=0
+restart shift_us=60000000 new=2 old_replays=0 duplicates=0
+stall seconds=60 virtual_s=1801 total=9000 drained=8955 drops=45 peak=256 tx_history=1024 rx_window=1024

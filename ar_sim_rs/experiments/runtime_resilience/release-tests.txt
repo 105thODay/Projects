@@ -1,0 +1,216 @@
+   Compiling ar_net v0.1.0 (ar_sim_rs/crates/ar_net)
+   Compiling ar_runtime v0.1.0 (ar_sim_rs/crates/ar_runtime)
+   Compiling ar_device v0.1.0 (ar_sim_rs/crates/ar_device)
+    Finished `release` profile [optimized + debuginfo] target(s) in 35.91s
+     Running unittests src/main.rs (target/release/build/ar_device/15a8ea1636c03cc2/out/ar_device-15a8ea1636c03cc2)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/release/build/ar_net/9ed32ead2c03cf1f/out/ar_net-9ed32ead2c03cf1f)
+
+running 30 tests
+test api::tests::the_refusal_codes_are_the_hicds_fourteen ... ok
+test delivery::tests::the_window_edge_never_turns_an_old_copy_into_a_new_action ... ok
+test delivery::bounded_repair_history_and_new_boot_floor ... ok
+test ledger::tests::the_window_rolls ... ok
+test ledger::tests::repair_spends_what_the_others_leave_but_never_the_urgent_reserve ... ok
+test ledger::tests::state_cannot_spend_the_urgent_reserve_or_the_repair_share ... ok
+test session::succession::storage::tests::incoming_voter_cannot_supply_third_old_vote_or_forge_install_for_another ... ok
+test api::tests::the_indications_are_the_hicds_fifteen ... ok
+test ledger::tests::the_wait_for_room_is_the_time_until_enough_frames_leave_the_second ... ok
+test session::succession::storage::tests::promise_and_acceptance_survive_repeated_restarts_and_duplicate_requests ... ok
+test session::succession::storage::tests::recovered_writer_needs_three_fresh_promises_and_never_reuses_serials ... ok
+test session::succession::storage::tests::departed_and_closed_peers_never_restart_ready ... ok
+test session::succession::storage::tests::no_reply_at_any_failed_write_boundary ... ok
+test session::succession::storage::tests::object_intent_and_learned_record_survive_only_published_writes ... ok
+test session::succession::storage::tests::nonvoter_never_reissues_a_precrash_ballot ... ok
+test session::succession::storage::tests::replayed_election_cannot_activate_a_stale_writer ... ok
+test session::succession::storage::tests::recovering_writer_finishes_hidden_close_before_serving ... ok
+test session::succession::storage::tests::reopened_peer_cannot_claim_marker_readiness_or_vote_after_its_removal ... ok
+test session::succession::storage::tests::missing_corrupt_locked_and_wrong_identity_stores_are_refused ... ok
+test session::tests::a_newcomer_that_hears_no_one_plays_after_one_window_with_markers_locked ... ok
+test session::succession::storage::tests::seat_change_requires_three_old_votes_and_the_exact_alternate ... ok
+test session::succession::storage::tests::storage_failure_cannot_announce_commit_or_consume_local_vote ... ok
+test session::tests::a_newcomer_plays_before_its_catchup_ends_and_marks_after ... ok
+test session::tests::admit_join_is_refused_with_the_hicds_codes ... ok
+test session::tests::a_newcomer_that_missed_its_admission_gets_the_catchup_again ... ok
+test session::succession::storage::tests::staged_replacement_syncs_before_reply_but_cannot_vote_until_commit ... ok
+test session::tests::calls_are_refused_with_the_hicds_codes ... ok
+test session::tests::a_tombstone_outranks_a_late_create ... ok
+test session::tests::the_cap_refuses_a_marker_and_never_evicts ... ok
+test session::tests::two_newcomers_admitted_together_both_become_ready ... ok
+
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/diagnostics.rs (target/release/build/ar_net/2569fc8531159b21/out/diagnostics-2569fc8531159b21)
+
+running 6 tests
+test a_configuration_that_cannot_work_is_named_before_anything_is_sent ... ok
+test a_voting_session_that_cannot_start_says_which_setting_is_wrong ... ok
+test a_refused_call_says_who_what_and_how_many ... ok
+test the_ledger_names_the_rule_that_refused_and_the_bits_behind_it ... ok
+test the_transport_reports_refused_inputs_and_deferred_frames_with_the_setting_to_change ... ok
+test a_store_that_cannot_open_says_what_to_pass_instead ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/lifecycle.rs (target/release/build/ar_net/5573901d0774ab4c/out/lifecycle-5573901d0774ab4c)
+
+running 3 tests
+test the_party_leader_sees_who_hears_whom_and_what_an_admission_costs ... ok
+test a_lobby_carries_avatars_and_refuses_inputs_until_the_match_starts ... ok
+test inputs_lock_again_for_a_newcomer_a_leaver_and_a_closed_session ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running tests/lobby.rs (target/release/build/ar_net/afac8f00abd057c5/out/lobby-afac8f00abd057c5)
+
+running 24 tests
+test a_device_without_a_store_cannot_start_or_follow_and_says_why ... ok
+test a_lobby_locks_markers_and_the_library_seats_the_members_by_hearing ... ok
+test a_leaving_writer_hands_the_office_over_before_it_goes ... ok
+test a_member_that_misses_the_start_record_asks_and_takes_its_seat ... ok
+test a_candidate_that_waits_is_told_why ... ok
+test a_candidate_without_a_seat_receives_and_keeps_no_marker_map ... ok
+test a_cell_session_starts_with_shared_objects_and_every_marker_is_voted ... ok
+test a_cell_session_closes_itself_after_sixty_seconds_with_two_transmitting ... ok
+test a_member_resumes_a_lobby_started_session_from_its_store ... ok
+test a_durable_writer_hands_over_and_its_successor_revalidates ... ok
+test a_sponsored_candidate_gets_the_map_only_after_its_admission ... ok
+test join_requests_on_hand_stop_at_the_seats_a_session_can_issue ... ok
+test open_admits_anyone_and_closed_admits_only_a_returning_member ... ok
+test sponsored_admits_on_a_members_word_and_not_before ... ok
+test start_match_refuses_a_wrong_size_and_a_single_group_keeps_its_leader ... ok
+test the_voters_depose_a_writer_whose_change_fails_twice ... ok
+test a_lost_duplicated_or_reordered_part_still_yields_the_whole_map ... ok
+test a_request_has_one_outcome_whenever_the_writer_is_lost ... ok
+test a_writer_resigns_to_a_better_placed_member_after_its_tenure_and_the_hold ... ok
+test the_writer_warns_as_the_roster_indices_run_low ... ok
+test a_volatile_newcomer_skips_the_history_too ... ok
+test a_newcomer_takes_a_snapshot_and_skips_the_history ... ok
+test an_assembly_is_dropped_when_the_session_moves_on_or_the_writer_changes ... ok
+test a_refused_or_unseen_request_says_so_and_the_store_reports_its_cost ... ok
+
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+
+     Running tests/succession.rs (target/release/build/ar_net/5f42ec18279a7b95/out/succession-5f42ec18279a7b95)
+
+running 23 tests
+test closing_requires_three_acceptances_and_missed_terminal_record_is_repaired ... ok
+test invalid_rosters_replayed_legacy_records_and_bad_vote_masks_are_ignored ... ok
+test isolated_founder_cannot_commit_even_with_duplicate_replies ... ok
+test hidden_accepted_edit_is_recovered_before_the_writer_changes ... ok
+test explicit_leave_preserves_the_founders_index_and_successor_can_admit ... ok
+test brief_cut_does_not_start_an_election_and_stale_heartbeat_does_not_defer_one ... ok
+test nonvoter_can_take_over_but_cannot_supply_a_vote ... ok
+test live_writer_retries_an_accepted_close_after_a_long_reply_outage ... ok
+test losing_two_services_uses_rank_two_and_losing_three_stalls ... ok
+test replacement::delayed_presence_cannot_displace_a_voter_sending_current_summaries ... ok
+test replacement::three_lost_at_once_stall_even_when_all_alternates_are_present ... ok
+test replacement::accepted_point_survives_writer_loss_before_commit ... ok
+test replacement::restart_hides_live_record_until_fresh_response ... ok
+test replacement::unreachable_first_alternate_does_not_starve_the_next_one ... ok
+test replacement::two_voters_cannot_grant_even_after_requester_restart ... ok
+test sixty_four_peers_keep_indices_epoch_and_retained_set_through_two_elections ... ok
+test replacement::two_replacements_survive_stale_packets_cold_boot_and_third_loss ... ok
+test sole_intersecting_voter_recovers_chosen_edit_then_elects_writer ... ok
+test replacement::accepted_tombstone_survives_writer_loss_before_commit ... ok
+test replacement::writer_crash_during_staging_or_after_acceptance_recovers_one_history ... ok
+test replacement::old_minority_of_two_cannot_promote_the_other_fifty_nine ... ok
+test replacement::whole_cell_outage_and_brief_silence_do_not_move_seats ... ok
+test replacement::final_slot_during_install_and_offline_delete ... ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+
+     Running tests/transport.rs (target/release/build/ar_net/3afc955157a247c9/out/transport-3afc955157a247c9)
+
+running 6 tests
+test a_delayed_copy_cannot_reopen_a_retired_volatile_window ... ok
+test capture_time_survives_publication_and_stale_samples_stop ... ok
+test the_urgent_reserve_holds_seven_inputs_a_second ... ok
+test an_input_goes_out_on_three_consecutive_opportunities_and_a_lost_one_is_repaired ... ok
+test a_renderer_gets_the_newest_pose_and_each_input_once ... ok
+test every_queue_stops_at_its_limit_and_says_what_it_discarded ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+     Running unittests src/lib.rs (target/release/build/ar_runtime/b8ebf64086def00d/out/ar_runtime-b8ebf64086def00d)
+
+running 7 tests
+test bounded_output_counts_evictions ... ok
+test worker::clock_does_not_drift_or_replay_missed_ticks ... ok
+test resilience::restart_summary_repairs_only_the_current_range ... ok
+test resilience::restart_reordering_and_clock_steps ... ok
+test resilience::jitter_loss_repair_and_drift ... ok
+test resilience::stalled_renderer_and_long_running_queues ... ok
+test resilience::minority_partition_and_heal ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.03s
+
+     Running tests/runtime.rs (target/release/build/ar_runtime/9c3ce51aa6b46a3a/out/runtime-9c3ce51aa6b46a3a)
+
+running 3 tests
+test pose_expiry_and_restart ... ok
+test lobby_locks_inputs_and_exposes_marker_locations ... ok
+test durable_writer_loss_and_resume ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.24s
+
+     Running unittests src/lib.rs (target/release/build/cot_codec/ceae41d4b58760b4/out/cot_codec-ceae41d4b58760b4)
+
+running 6 tests
+test clib::tests::doubles_follow_glibc ... ok
+test clib::tests::fixed_matches_glibc_spelling ... ok
+test clib::tests::integers_follow_glibc ... ok
+test clib::tests::iso_scan_follows_sscanf ... ok
+test xml::tests::errors_match_the_reference ... ok
+test xml::tests::parses_the_subset ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/corpus.rs (target/release/build/cot_codec/14a3f3c156dc054a/out/corpus-14a3f3c156dc054a)
+
+running 3 tests
+test corrupted_messages_match_the_reference ... ok
+test synthetic_messages_match_the_reference ... ok
+test simulator_messages_match_the_reference ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.62s
+
+     Running unittests src/lib.rs (target/release/build/cot_draft/101fc87230841c9e/out/cot_draft-101fc87230841c9e)
+
+running 6 tests
+test authority::tests::full_size_object_frames_fit_the_payload_budget ... ok
+test authority::tests::authority_roundtrips_with_full_roster ... ok
+test tests::sizes ... ok
+test tests::reference_codec_messages_are_not_drafts ... ok
+test tests::every_kind_round_trips_and_fits_a_datagram ... ok
+test tests::corruption_never_panics ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+   Doc-tests ar_net
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests ar_runtime
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests cot_codec
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests cot_draft
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

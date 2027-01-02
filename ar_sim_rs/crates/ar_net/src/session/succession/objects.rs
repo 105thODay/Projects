@@ -208,6 +208,7 @@ impl Session {
         }
         o.intent = Some(op);
         o.next = 0;
+        self.settle(&op, crate::api::Outcome::Pending);
         if !self.checkpoint() {
             let why = "the request could not be written to the durable store, so it was \
                        not sent; read Session::storage_error() and stop this instance"
@@ -299,6 +300,24 @@ impl Session {
         let o = s.objects.as_mut().unwrap();
         o.intent = None;
         let id = op.item;
+        // One outcome a request. The map settles it unless this device left or the
+        // session closed first: then the decision may have been made unseen.
+        let applied = match (o.items.get(&id), op.point) {
+            (Some(_), Some(_)) => true,
+            (Some(held), None) => held.point.is_none(),
+            (None, _) => false,
+        };
+        let unseen = s.committed.closed || self.state == State::Left;
+        let revision = Some(self.revision);
+        self.settle(
+            &op,
+            match (applied, unseen) {
+                (true, _) => crate::api::Outcome::Committed { revision },
+                (false, true) => crate::api::Outcome::Unknown,
+                (false, false) => crate::api::Outcome::Refused,
+            },
+        );
+        let o = self.succession.as_mut().unwrap().objects.as_mut().unwrap();
         if op.point.is_some() && !o.items.contains_key(&id) {
             self.counters.markers_refused += 1;
             self.note(

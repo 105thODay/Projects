@@ -43,6 +43,16 @@ impl Rotation {
         now >= self.retry_after[i]
             && self.seen[i].is_some_and(|t| now.saturating_sub(t) < 1200 * MS)
     }
+    /// When the third most recently heard of `seats` was heard: the last moment a
+    /// majority of the voters was known present. None until three have been heard.
+    pub(super) fn quorum_seen(&self, seats: u64) -> Option<u64> {
+        let mut seen: Vec<u64> = (0..64)
+            .filter(|i| seats & (1 << i) != 0)
+            .filter_map(|i| self.seen[i])
+            .collect();
+        seen.sort_unstable_by(|a, b| b.cmp(a));
+        seen.get(QUORUM as usize - 1).copied()
+    }
     fn recent(&self, i: usize, now: u64) -> bool {
         self.seen[i].is_some_and(|t| now.saturating_sub(t) < SUSPECT)
     }

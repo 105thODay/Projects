@@ -285,6 +285,71 @@ impl Capabilities {
     }
 }
 
+/// The writer's office as one device sees it (HICD 4.16). `local_writer` is that device's
+/// own belief and proves nothing: during a handover two devices can hold it at once, in
+/// different terms, until the old writer learns of the election. Judge a change by its
+/// committed revision (`Outcome`, `on_roster_changed`), never by this flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthorityView {
+    /// The writer of the last decision this device holds, and its term.
+    pub writer: Uid,
+    pub term: u64,
+    /// The roster epoch and the revision of that decision.
+    pub epoch: u32,
+    pub revision: u64,
+    /// This device believes it is the writer.
+    pub local_writer: bool,
+    /// How old this device's evidence of a working majority is, in nanoseconds. For the
+    /// writer: since a majority of voters last answered one of its rounds or, with
+    /// rotating voters, was last heard present. For anyone else: since the writer's last
+    /// heartbeat. None if it has none yet. Evidence ages: a peer can be lost the moment
+    /// after it was heard.
+    pub evidence_age_ns: Option<u64>,
+    /// This device is catching up: after a restart, after a seat change, or while it
+    /// lacks the marker map.
+    pub syncing: bool,
+    /// A change this device proposed awaits its votes.
+    pub change_pending: bool,
+    /// False once the durable store has failed; the device is then fenced.
+    pub storage_ok: bool,
+}
+
+/// A marker request a device made: to create `marker`, or to delete it. The identifier is
+/// stable across retries, a writer change and a restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestId {
+    pub marker: MarkerId,
+    pub delete: bool,
+}
+
+/// What became of a request (HICD 4.16). Only `Committed` is success.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The voters have not decided. The library keeps retrying; do not ask again.
+    Pending,
+    /// Decided and applied, at `revision` when this device saw the commit itself.
+    Committed { revision: Option<u64> },
+    /// The voters will not apply it: the cap was filled first, or the marker to delete
+    /// was never live.
+    Refused,
+    /// This device left, or the session closed, before it learned the decision. The
+    /// request may have been committed: ask `request_outcome` again once the device is
+    /// back and its map is confirmed, and never repeat a create blindly.
+    Unknown,
+}
+
+/// The durable store's write cost (HICD 4.16): every write runs inside the send path and
+/// a vote waits for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageTiming {
+    pub writes: u64,
+    /// Total time in the data file's sync and in the directory's sync, nanoseconds.
+    pub file_sync_ns: u64,
+    pub dir_sync_ns: u64,
+    /// The longest single write, start to finish.
+    pub worst_write_ns: u64,
+}
+
 /// How a cell session keeps its shared state (HICD 4.14, Decided 2 January 2027).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CellMode {
@@ -382,6 +447,12 @@ pub enum Indication {
     SessionCountdown { seconds_left: u32 },
     /// All members: a new writer was confirmed in automatic mode. Manual D-06 stays open.
     LeadershipChanged { leader: Uid },
+    /// The requester: its marker request was decided, or its outcome became unknown.
+    /// Proposed (HICD 4.16). Built.
+    RequestOutcome {
+        request: RequestId,
+        outcome: Outcome,
+    },
     /// This device: what it may do changed, by a gain or a loss. The match start shows
     /// here as `send_input` gained. Proposed (HICD 4.15). Built.
     CapabilitiesChanged {
@@ -411,6 +482,7 @@ impl Indication {
             Indication::Admission(_) => "on_admission",
             Indication::JoinReady => "on_join_ready",
             Indication::CapabilitiesChanged { .. } => "on_capabilities_changed",
+            Indication::RequestOutcome { .. } => "on_request_outcome",
             Indication::MarkersReady => "on_markers_ready",
             Indication::RosterChanged { .. } => "on_roster_changed",
             Indication::MemberFreshness { .. } => "on_member_freshness",

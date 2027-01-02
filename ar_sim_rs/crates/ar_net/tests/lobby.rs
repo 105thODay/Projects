@@ -1,10 +1,11 @@
 //! The lobby, the start of a cell session, admission by policy, and the self-close
 //! (HICD 4.11 to 4.13). Real sessions exchange encoded frames; each step is 10 ms.
-use ar_net::api::ItemId;
 use ar_net::api::{
     AdmissionPolicy, CellMode, Dissolved, Indication, MarkerChange, Profile, Refusal, Uid,
 };
+use ar_net::api::{ItemId, Outcome, RequestId};
 use ar_net::session::{Outgoing, Session, SessionConfig, State};
+use cot_draft::authority::Action;
 use cot_draft::authority::MarkerPoint;
 use cot_draft::Draft;
 use std::path::PathBuf;
@@ -933,4 +934,266 @@ fn an_assembly_is_dropped_when_the_session_moves_on_or_the_writer_changes() {
         net.peers[successor].shared_snapshot()
     );
     assert_eq!(net.peers[late].leader(), net.peers[successor].leader());
+}
+
+fn action(draft: &Draft) -> Option<&Action> {
+    match draft {
+        Draft::Authority(m) => Some(&m.action),
+        _ => None,
+    }
+}
+
+/// Runs `ms` among `active`, counting the steps with no writer flag, one, and several.
+fn flags(
+    net: &mut Net,
+    active: &[usize],
+    ms: u64,
+    allow: &impl Fn(usize, usize, &Draft) -> bool,
+) -> [u32; 3] {
+    let mut counts = [0; 3];
+    for _ in 0..ms / 10 {
+        net.step(active, allow);
+        let writers = active
+            .iter()
+            .filter(|id| net.peers[**id].is_leader())
+            .count();
+        counts[writers.min(2)] += 1;
+    }
+    counts
+}
+
+/// The final outcomes `id` was told of, for `request`.
+fn told(net: &Net, id: usize, request: RequestId) -> Vec<Outcome> {
+    let mine = |i: &Indication| match i {
+        Indication::RequestOutcome {
+            request: r,
+            outcome,
+        } if *r == request => Some(*outcome),
+        _ => None,
+    };
+    net.seen[id].iter().filter_map(mine).collect()
+}
+
+#[test]
+fn a_request_has_one_outcome_whenever_the_writer_is_lost() {
+    // The writer is lost at three moments of a request from device 5: before it hears the
+    // request, after it has proposed but before any voter hears, and after the voters
+    // accepted but before anyone hears the commit.
+    type Lost = fn(usize, &Draft) -> bool;
+    let unheard: Lost = |_, _| true;
+    let proposed: Lost = |_, d| {
+        matches!(
+            action(d),
+            Some(Action::Prepare | Action::Accept(_) | Action::Commit { .. })
+        )
+    };
+    let accepted: Lost = |_, d| matches!(action(d), Some(Action::Commit { .. }));
+    for (name, lost) in [
+        ("unheard", unheard),
+        ("proposed", proposed),
+        ("accepted", accepted),
+    ] {
+        let mut net = mapped(name, AdmissionPolicy::Closed, 2);
+        let writer = (0..7).find(|id| net.peers[*id].is_leader()).unwrap();
+        assert_eq!(writer, 0);
+        let everyone = net.all();
+        let marker = net.peers[5].request_marker(point(77)).unwrap();
+        let request = RequestId {
+            marker,
+            delete: false,
+        };
+        assert_eq!(
+            net.peers[5].request_outcome(request),
+            Some(Outcome::Pending)
+        );
+        // While the writer still runs, the frames `lost` names never leave it.
+        let during = flags(&mut net, &everyone, 400, &|from, to, draft| {
+            !(from == writer && (name == "unheard" || lost(to, draft)))
+                && !(to == writer && name == "unheard")
+        });
+        assert_eq!(
+            net.peers[5].request_outcome(request),
+            Some(Outcome::Pending),
+            "{name}"
+        );
+        assert!(
+            told(&net, 5, request).is_empty(),
+            "{name}: no success before a commit"
+        );
+        // The old writer still believes it holds the office; that flag proved nothing.
+        assert!(net.peers[writer].is_leader(), "{name}");
+        // It stops. The survivors elect a successor, which finishes the one request.
+        let survivors = [1, 2, 3, 4, 5, 6];
+        let after = flags(&mut net, &survivors, 3000, &|_, _, _| true);
+        let successor = survivors
+            .iter()
+            .copied()
+            .find(|id| net.peers[*id].is_leader())
+            .unwrap();
+        let view = net.peers[successor].authority(net.now).unwrap();
+        assert!(
+            view.local_writer && view.storage_ok && view.term > 64,
+            "{name}"
+        );
+        assert!(
+            view.evidence_age_ns.is_some_and(|age| age < 700 * MS),
+            "{name}"
+        );
+        let revision = net.peers[successor].summary()["revision"].as_u64();
+        // Two revisions follow: the election and the marker. An accepted value the
+        // successor recovers is committed first, and the election takes the next slot.
+        assert_eq!(revision, Some(5), "{name}");
+        let at = if name == "accepted" { Some(4) } else { Some(5) };
+        assert_eq!(
+            told(&net, 5, request),
+            [Outcome::Committed { revision: at }],
+            "{name}"
+        );
+        for id in survivors {
+            let held = net.peers[id].shared_snapshot().unwrap();
+            assert_eq!(
+                held.len(),
+                3,
+                "{name}: device {id} holds one new marker, not two"
+            );
+            assert_eq!(
+                held.get(&marker).and_then(|m| m.point),
+                Some(point(77)),
+                "{name}"
+            );
+            assert_eq!(
+                net.peers[id].summary()["revision"].as_u64(),
+                revision,
+                "{name}"
+            );
+        }
+        // No device was ever writer beside another among the survivors; the gap with no
+        // writer is the election.
+        assert_eq!(after[2], 0, "{name}: {after:?}");
+        assert!(
+            after[0] > 0 && during[2] == 0,
+            "{name}: {during:?} {after:?}"
+        );
+        // The old writer comes back still flagged, in the old term. Its flag drops when it
+        // hears the successor; nothing it proposed was reported as done.
+        let back = flags(&mut net, &everyone, 2000, &|_, _, _| true);
+        assert!(!net.peers[writer].is_leader(), "{name}");
+        assert!(
+            back[2] > 0 && back[2] < 100,
+            "{name}: two flags only until it hears: {back:?}"
+        );
+        assert_eq!(
+            net.peers[writer].shared_snapshot(),
+            net.peers[successor].shared_snapshot()
+        );
+        assert_eq!(told(&net, 5, request).len(), 1, "{name}");
+    }
+}
+
+#[test]
+fn a_refused_or_unseen_request_says_so_and_the_store_reports_its_cost() {
+    // The cap is 50. Two devices ask for the last slot; one is refused.
+    let mut net = mapped("cap", AdmissionPolicy::Closed, 49);
+    let everyone = net.all();
+    let a = net.peers[1].request_marker(point(1)).unwrap();
+    let b = net.peers[2].request_marker(point(2)).unwrap();
+    net.run(&everyone, 1500);
+    let (a, b) = (
+        RequestId {
+            marker: a,
+            delete: false,
+        },
+        RequestId {
+            marker: b,
+            delete: false,
+        },
+    );
+    let outcomes = [told(&net, 1, a), told(&net, 2, b)];
+    let won = outcomes
+        .iter()
+        .filter(|o| matches!(o[..], [Outcome::Committed { .. }]))
+        .count();
+    let lost = outcomes
+        .iter()
+        .filter(|o| o[..] == [Outcome::Refused])
+        .count();
+    assert_eq!((won, lost), (1, 1), "{outcomes:?}");
+    assert_eq!(net.peers[0].shared_snapshot().unwrap().len(), 50);
+    // A delete by two devices at once: the marker goes once and both are told it is gone.
+    let target = net.peers[0]
+        .shared_snapshot()
+        .unwrap()
+        .keys()
+        .next()
+        .copied()
+        .unwrap();
+    net.peers[3].request_tombstone(target).unwrap();
+    net.peers[4].request_tombstone(target).unwrap();
+    net.run(&everyone, 1500);
+    let request = RequestId {
+        marker: target,
+        delete: true,
+    };
+    for id in [3, 4] {
+        assert!(
+            matches!(told(&net, id, request)[..], [Outcome::Committed { .. }]),
+            "device {id}"
+        );
+    }
+    // A device that leaves with a request pending learns nothing of it: unknown, not refused.
+    let free = net.peers[0]
+        .shared_snapshot()
+        .unwrap()
+        .values()
+        .find(|m| m.point.is_some())
+        .unwrap()
+        .item;
+    net.peers[5].request_tombstone(free).unwrap();
+    net.peers[5].leave_session().unwrap();
+    net.run(&everyone, 200);
+    let request = RequestId {
+        marker: free,
+        delete: true,
+    };
+    assert_eq!(told(&net, 5, request), [Outcome::Unknown]);
+    assert_eq!(
+        net.peers[5].request_outcome(request),
+        Some(Outcome::Unknown)
+    );
+    // Every durable device counted its writes and the time its syncs took.
+    let timing = net.peers[0].storage_timing().unwrap();
+    assert!(timing.writes > 50 && timing.worst_write_ns > 0);
+    assert!(timing.file_sync_ns + timing.dir_sync_ns <= timing.writes * timing.worst_write_ns);
+    // With three of the five voters gone, no change can be decided: a request stays
+    // pending, nobody takes the office, and the evidence of a majority grows old.
+    let minority = [3, 4, 6];
+    let live = net.peers[0]
+        .shared_snapshot()
+        .unwrap()
+        .values()
+        .find(|m| m.point.is_some());
+    let target = live.unwrap().item;
+    net.peers[6].request_tombstone(target).unwrap();
+    let counts = flags(&mut net, &minority, 4000, &|_, _, _| true);
+    let request = RequestId {
+        marker: target,
+        delete: true,
+    };
+    assert_eq!(
+        net.peers[6].request_outcome(request),
+        Some(Outcome::Pending)
+    );
+    assert!(told(&net, 6, request).is_empty());
+    assert_eq!(
+        (counts[1], counts[2]),
+        (0, 0),
+        "no writer in a minority: {counts:?}"
+    );
+    let view = net.peers[6].authority(net.now).unwrap();
+    assert!(!view.local_writer && view.evidence_age_ns.unwrap() > 3000 * MS);
+    assert_eq!(
+        view.writer,
+        Uid(uid(0)),
+        "the last committed writer is still remembered"
+    );
 }

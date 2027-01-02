@@ -26,6 +26,8 @@ pub(in crate::session) struct Store {
     _lock: File,
     identity: Identity,
     writes: u64,
+    // Time spent in the two syncs, and the longest write: they run in the send path.
+    timing: crate::api::StorageTiming,
     // Reserve heartbeat serials in blocks rather than syncing on every heartbeat.
     serial_limit: u64,
     state_limit: i64,
@@ -136,6 +138,7 @@ impl Store {
             _lock: lock,
             identity,
             writes: 0,
+            timing: Default::default(),
             serial_limit: 0,
             state_limit: 0,
             left: false,
@@ -152,7 +155,15 @@ impl Store {
         Ok(())
     }
 
+    pub(super) fn timing(&self) -> crate::api::StorageTiming {
+        crate::api::StorageTiming {
+            writes: self.writes,
+            ..self.timing
+        }
+    }
+
     fn save(&mut self, s: &Succession) -> io::Result<()> {
+        let started = std::time::Instant::now();
         let history = s
             .history
             .iter()
@@ -222,12 +233,22 @@ impl Store {
         f.write_all(&crc32fast::hash(&bytes).to_le_bytes())?;
         f.write_all(&bytes)?;
         self.boundary(Boundary::FileSync)?;
+        let timer = std::time::Instant::now();
         f.sync_all()?;
+        let file_ns = timer.elapsed().as_nanos() as u64;
         drop(f);
         self.boundary(Boundary::Rename)?;
         fs::rename(tmp, self.dir.join("state"))?;
         self.boundary(Boundary::DirectorySync)?;
+        let timer = std::time::Instant::now();
         sync_dir(&self.dir)?;
+        let dir_ns = timer.elapsed().as_nanos() as u64;
+        self.timing.file_sync_ns += file_ns;
+        self.timing.dir_sync_ns += dir_ns;
+        self.timing.worst_write_ns = self
+            .timing
+            .worst_write_ns
+            .max(started.elapsed().as_nanos() as u64);
         self.writes += 1;
         self.boundary(Boundary::Reply)
     }

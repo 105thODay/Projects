@@ -5,6 +5,7 @@
 mod objects;
 mod replacement;
 mod snapshot;
+mod status;
 pub(super) mod storage;
 use super::*;
 use cot_draft::authority::{Action, Authority, Decision};
@@ -73,6 +74,10 @@ pub(super) struct Succession {
     // receive or keep one (Decided 2 January 2027). It follows the vote without the map.
     map_withheld: bool,
     first_fetch: Option<u64>,
+    // When a majority of voters last answered one of this device's rounds.
+    last_quorum: Option<u64>,
+    // The outcomes of this device's recent marker requests.
+    outcomes: VecDeque<(crate::api::RequestId, crate::api::Outcome)>,
 }
 
 fn owner(ballot: u64) -> usize {
@@ -105,6 +110,8 @@ impl Succession {
             next_parts: 0,
             map_withheld: false,
             first_fetch: None,
+            last_quorum: None,
+            outcomes: VecDeque::new(),
             committed: Decision {
                 edit: None,
                 seats: VOTERS,
@@ -570,6 +577,7 @@ impl Session {
         if r.replies.count_ones() < QUORUM {
             return;
         }
+        s.last_quorum = Some(now);
         r.stage = match r.stage {
             Stage::Poll => Stage::Prepare,
             Stage::Prepare if s.recover_writer && r.prior == 0 => {

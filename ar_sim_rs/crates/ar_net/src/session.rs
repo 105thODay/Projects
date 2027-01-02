@@ -1626,6 +1626,7 @@ impl Session {
             self.pending_joins.clear();
         }
         self.state = State::Left;
+        self.abandon_requests();
         self.note("left", i64::from(index), i64::from(self.epoch), 0);
         Ok(())
     }

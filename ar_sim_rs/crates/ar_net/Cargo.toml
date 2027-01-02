@@ -10,3 +10,6 @@ rust-version.workspace = true
 cot_draft = { path = "../cot_draft" }
 serde_json = "1"
 crc32fast = "1"
+
+[features]
+recovery-load = []

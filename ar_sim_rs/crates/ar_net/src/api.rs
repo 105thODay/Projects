@@ -129,6 +129,64 @@ impl fmt::Display for Refusal {
     }
 }
 
+impl Refusal {
+    /// What the code means and where to look, in a sentence. The code tells an interface
+    /// what to show; a `Diagnostic` with this refusal tells a developer what happened.
+    pub fn meaning(self) -> &'static str {
+        match self {
+            Refusal::NotLeader => {
+                "only the leader (in a cell session, the current writer) may make this call"
+            }
+            Refusal::NotMember => "this device holds no roster index in the session",
+            Refusal::SessionClosed => "the session has closed and accepts nothing more",
+            Refusal::RosterFull => "the session already holds its capacity of present members",
+            Refusal::Capability => {
+                "a device, a size or an argument does not fit what the session can take"
+            }
+            Refusal::LeaderAbsent => "the leader has not been heard, so nobody can answer",
+            Refusal::NotReady => "the control is locked for now and unlocks without a new call",
+            Refusal::MarkerCap => "markers and tombstones together have reached the marker cap",
+            Refusal::UnknownMarker => "the session holds no live marker with that identifier",
+            Refusal::LedgerFull => "the rolling second has no room for this traffic",
+            Refusal::TooLate => "the moment for this call has passed",
+            Refusal::CellLimit => "the session already has its eight cells",
+            Refusal::CellFull => "the cell already holds eight members",
+            Refusal::UnknownCell => "the session has no cell with that number",
+        }
+    }
+}
+
+/// Something a developer should know: a call the library refused, a frame it could not
+/// send, a wait that ran out, or a setting that cannot work. `message` says what happened
+/// with the numbers behind it and names the setting to change, so nobody has to guess.
+/// Drain them with `Transport::take_diagnostics` (or `Session::take_diagnostics`) and log
+/// them; they are for the developer, never for the player.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    /// When, on the caller's clock; 0 before the first opportunity.
+    pub t_ns: u64,
+    /// The code the call returned, when a call was refused.
+    pub refusal: Option<Refusal>,
+    /// A short fixed name for the occurrence, to count or filter by: the call's name for a
+    /// refusal (`admit_join`), else what happened (`frames_deferred`, `round_timeout`).
+    pub what: &'static str,
+    pub message: String,
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let seconds = self.t_ns as f64 * 1e-9;
+        match self.refusal {
+            Some(refusal) => write!(
+                f,
+                "[{seconds:.3} s] {} -> {refusal}: {}",
+                self.what, self.message
+            ),
+            None => write!(f, "[{seconds:.3} s] {}: {}", self.what, self.message),
+        }
+    }
+}
+
 /// A reason the application supplies and the core carries without reading it (`refuse_join`,
 /// `close_session`, `remove_member`, `refuse_cell_change`). Its values are not yet ruled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

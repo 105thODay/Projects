@@ -30,7 +30,7 @@ use std::time::Instant;
 use cot_codec::{CotCodec, CotMessage, MessageKind, Operation, WireForm, ENTITY_STRIDE};
 use cot_draft::{Draft, ItemId};
 
-use crate::api::{Indication, Pose, Position, Refusal};
+use crate::api::{Diagnostic, Indication, Pose, Position, Refusal};
 use crate::ledger::{Class, Ledger};
 use crate::session::{kind, Outgoing, Session, MARKER_LOCAL_BASE};
 
@@ -82,6 +82,86 @@ pub struct TransportConfig {
     /// state cannot crowd out a vote: the first while this device holds a voting seat, is
     /// the writer, or has a round pending; the second otherwise. None keeps nothing back.
     pub authority_headroom: Option<(u64, u64)>,
+}
+
+/// Payload bytes of an avatar state, a summary and an event in `tak_lean` form (Network
+/// Layer ICD section 5), for `TransportConfig::review`.
+const STATE_BYTES: u64 = 356;
+const SUMMARY_BYTES: u64 = 246;
+const EVENT_BYTES: u64 = 450;
+
+impl TransportConfig {
+    /// Settings that cannot work together, each with the arithmetic and what to change.
+    /// `Transport::new` raises them as diagnostics; call this to check a configuration
+    /// before starting. An empty list means the steady traffic fits the ledger.
+    pub fn review(&self) -> Vec<String> {
+        let mut faults = Vec::new();
+        let frame = |bytes: u64| (bytes + self.overhead_bytes) * 8;
+        let held = self.urgent_reserve_bits + self.repair_share_bits;
+        let share = self.limit_bits.saturating_sub(held);
+        if share == 0 {
+            faults.push(format!(
+                "urgent_reserve_bits ({}) plus repair_share_bits ({}) take all of limit_bits \
+                 ({}): no avatar state, summary or vote can ever be sent. Raise limit_bits \
+                 or lower a reserve.",
+                self.urgent_reserve_bits, self.repair_share_bits, self.limit_bits
+            ));
+        }
+        let headroom = self.authority_headroom.map_or(0, |(active, _)| active);
+        let state_hz = self.state_hz + if self.cells { self.session_hz } else { 0.0 };
+        let steady =
+            state_hz * frame(STATE_BYTES) as f64 + self.summary_hz * frame(SUMMARY_BYTES) as f64;
+        let open = share.saturating_sub(headroom);
+        if share > 0 && steady > open as f64 {
+            faults.push(format!(
+                "steady traffic needs about {:.0} bit/s and only {open} are open to it: {:.1} \
+                 avatar states a second at {} bits and {} summaries at {} bits, against \
+                 limit_bits {} less urgent_reserve_bits {}, repair_share_bits {} and {headroom} \
+                 of authority headroom. Avatar states will be deferred and dropped. Lower \
+                 state_hz, session_hz or summary_hz, or raise limit_bits.",
+                steady,
+                state_hz,
+                frame(STATE_BYTES),
+                self.summary_hz,
+                frame(SUMMARY_BYTES),
+                self.limit_bits,
+                self.urgent_reserve_bits,
+                self.repair_share_bits
+            ));
+        }
+        let inputs = self.max_events_per_s as u64 * u64::from(self.copies) * frame(EVENT_BYTES);
+        if inputs > self.urgent_reserve_bits {
+            faults.push(format!(
+                "max_events_per_s ({}) inputs of {} copies at {} bits need {inputs} bit/s, and \
+                 urgent_reserve_bits is {}. Copies will wait for room and miss the 100 ms \
+                 bound. Lower max_events_per_s or copies, or raise urgent_reserve_bits.",
+                self.max_events_per_s,
+                self.copies,
+                frame(EVENT_BYTES),
+                self.urgent_reserve_bits
+            ));
+        }
+        if self.copies == 0 {
+            faults.push(
+                "copies is 0: no urgent frame would ever be sent. The design sends 3.".to_string(),
+            );
+        }
+        if !(2..=64).contains(&self.participants) {
+            faults.push(format!(
+                "participants is {}: the codec is built for 2 to 64 roster indices.",
+                self.participants
+            ));
+        }
+        let rates = [("state_hz", self.state_hz), ("summary_hz", self.summary_hz)];
+        for (name, hz) in rates {
+            if !(hz.is_finite() && hz > 0.0) {
+                faults.push(format!(
+                    "{name} is {hz}: a schedule needs a rate above zero."
+                ));
+            }
+        }
+        faults
+    }
 }
 
 /// Where and how sure: the fields an event or an avatar state carries besides its pose.
@@ -260,6 +340,16 @@ pub struct Transport {
     /// Frames the session wants sent, until `begin` sends them.
     session_out: Vec<Outgoing>,
 
+    // What a developer should know (`api::Diagnostic`).
+    diagnostics: Vec<Diagnostic>,
+    /// Frames the ledger refused since the last report, by class: since when, how many,
+    /// and the latest in words. One report a second for each class, not one a frame.
+    refused: [(u64, u32, String); 4],
+    /// When each other repeating diagnostic was last raised, to hold it to one a second.
+    last_said: HashMap<&'static str, u64>,
+    /// The newest time the caller gave.
+    clock_ns: u64,
+
     // Its schedules: when each is next due.
     next_state_ns: f64,
     next_session_ns: f64,
@@ -276,6 +366,12 @@ impl Transport {
             config.urgent_reserve_bits,
             config.repair_share_bits,
         );
+        let review = config.review().into_iter().map(|message| Diagnostic {
+            t_ns: 0,
+            refusal: None,
+            what: "config_review",
+            message,
+        });
         Transport {
             codec,
             ledger,
@@ -300,6 +396,10 @@ impl Transport {
             resends: VecDeque::new(),
             last_resend: HashMap::new(),
             session_out: Vec::new(),
+            diagnostics: review.collect(),
+            refused: Default::default(),
+            last_said: HashMap::new(),
+            clock_ns: 0,
             next_state_ns: 0.0,
             next_session_ns: 0.0,
             next_summary_ns: 0.0,
@@ -334,6 +434,92 @@ impl Transport {
         self.session
             .as_mut()
             .map_or_else(Vec::new, Session::take_indications)
+    }
+
+    /// What a developer should know since the last call, the session's included, oldest
+    /// first: every refusal with its reason, deferred frames by class once a second, waits
+    /// that ran out, and settings that cannot work. Log them; see `api::Diagnostic`.
+    pub fn take_diagnostics(&mut self) -> Vec<Diagnostic> {
+        let mut all = std::mem::take(&mut self.diagnostics);
+        if let Some(session) = self.session.as_mut() {
+            all.extend(session.take_diagnostics());
+        }
+        all.sort_by_key(|diagnostic| diagnostic.t_ns);
+        all
+    }
+
+    /// Raises a diagnostic, at most once a second for each `what`.
+    fn advise(
+        &mut self,
+        what: &'static str,
+        refusal: Option<Refusal>,
+        message: impl FnOnce() -> String,
+    ) {
+        let t_ns = self.clock_ns;
+        let recent = |last: &u64| t_ns < last + SECOND_NS;
+        if !self.last_said.get(what).is_some_and(recent) {
+            self.last_said.insert(what, t_ns);
+            let message = message();
+            self.diagnostics.push(Diagnostic {
+                t_ns,
+                refusal,
+                what,
+                message,
+            });
+        }
+    }
+
+    /// Reports the frames the ledger refused, class by class, once a second has passed
+    /// since that class's first unreported refusal.
+    fn report_refused(&mut self, t_ns: u64) {
+        let config = &self.config;
+        let advice = [
+            format!(
+                "Each waits an opportunity, which eats into the 100 ms bound. The urgent \
+                 reserve (urgent_reserve_bits {}) is sized for max_events_per_s ({}) inputs \
+                 of {} copies plus session records: lower max_events_per_s, or raise \
+                 urgent_reserve_bits or limit_bits.",
+                config.urgent_reserve_bits, config.max_events_per_s, config.copies
+            ),
+            format!(
+                "Each was dropped; the next state replaces it, so peers see this avatar \
+                 update less often. Lower state_hz ({}), session_hz ({}) or summary_hz ({}), \
+                 or raise limit_bits ({}).",
+                config.state_hz, config.session_hz, config.summary_hz, config.limit_bits
+            ),
+            format!(
+                "A summary or calibration retries at the next opportunity; a vote message \
+                 (kind 15) is lost, and its round may then time out. State and control \
+                 share one allowance: lower state_hz ({}) or summary_hz ({}), or raise \
+                 authority_headroom ({:?}) so state leaves room for votes.",
+                config.state_hz, config.summary_hz, config.authority_headroom
+            ),
+            format!(
+                "Each resend waits, so a member that missed an event gets it later. Raise \
+                 repair_share_bits ({}) or limit_bits.",
+                config.repair_share_bits
+            ),
+        ];
+        for class in [Class::Urgent, Class::State, Class::Control, Class::Repair] {
+            let (since, count, latest) = &mut self.refused[class as usize];
+            if *count == 0 || t_ns < *since + SECOND_NS {
+                continue;
+            }
+            let message = format!(
+                "the ledger refused {count} {} frame{} in {:.1} s; the latest: {latest}. {}",
+                class.name(),
+                if *count == 1 { "" } else { "s" },
+                (t_ns - *since) as f64 * 1e-9,
+                advice[class as usize]
+            );
+            *count = 0;
+            self.diagnostics.push(Diagnostic {
+                t_ns,
+                refusal: None,
+                what: "frames_deferred",
+                message,
+            });
+        }
     }
 
     /// Everything done since the last call, in order; the caller sends each `Sent`.
@@ -397,7 +583,19 @@ impl Transport {
         // Only the bits actually sent are charged.
         let yields = matches!(class, Class::State | Class::Control) && kind != kind::AUTHORITY;
         let margin = if yields { self.headroom } else { 0 };
-        if !self.ledger.admits(t_ns, bits + margin, class) {
+        if let Some(shortfall) = self.ledger.shortfall(t_ns, bits + margin, class) {
+            let (since, count, latest) = &mut self.refused[class as usize];
+            if *count == 0 {
+                *since = t_ns;
+            }
+            *count += 1;
+            *latest = format!(
+                "kind {kind}, {bits} bits{}: {shortfall}",
+                match margin {
+                    0 => String::new(),
+                    _ => format!(" plus {margin} of authority headroom"),
+                }
+            );
             self.stats.deferred[class as usize] += 1;
             self.trace.push(Trace::Deferred {
                 t_ns,
@@ -526,6 +724,7 @@ impl Transport {
 
     /// One datagram heard at `t_ns`: decode it, file it, and act on it.
     pub fn heard(&mut self, wire: &[u8], t_ns: u64) {
+        self.clock_ns = self.clock_ns.max(t_ns);
         let (bytes, hash) = (wire.len(), fnv1a(wire));
         let my_index = self.index().unwrap_or(-1);
         let stopwatch = Instant::now();
@@ -575,19 +774,39 @@ impl Transport {
                 }
                 return;
             }
-            Err(cot_draft::DecodeError::Malformed(_)) => {
+            Err(cot_draft::DecodeError::Malformed(reason)) => {
                 self.stats.decode_failures += 1;
                 self.trace.push(undecoded(stopwatch.elapsed().as_nanos()));
+                self.advise("decode_failure", None, || {
+                    format!(
+                        "a session message of {bytes} bytes was recognized but is malformed: \
+                         {reason}. The sender runs a different build of the draft schema \
+                         (the t-x-ar- types are drafts and change between commits); run \
+                         every device from one commit."
+                    )
+                });
                 return;
             }
             Err(cot_draft::DecodeError::NotDraft) => {}
         }
         let decoded = self.codec.decode(wire);
         let decode_ns = stopwatch.elapsed().as_nanos();
-        let Ok(message) = decoded else {
-            self.stats.decode_failures += 1;
-            self.trace.push(undecoded(decode_ns));
-            return;
+        let message = match decoded {
+            Ok(message) => message,
+            Err(error) => {
+                self.stats.decode_failures += 1;
+                self.trace.push(undecoded(decode_ns));
+                let (participants, seed) = (self.config.participants, self.config.session_seed);
+                self.advise("decode_failure", None, || {
+                    format!(
+                        "a datagram of {bytes} bytes did not decode ({error:?}). Either \
+                         another program shares this group and port, or the sender's codec \
+                         differs: every device needs the same TransportConfig::participants \
+                         ({participants}) and session_seed ({seed})."
+                    )
+                });
+                return;
+            }
         };
         if message.sender == my_index && my_index >= 0 {
             self.stats.own_dropped += 1;
@@ -696,6 +915,7 @@ impl Transport {
     /// Opens a send opportunity at `t_ns`: advances the session, withdraws this device's
     /// track if it just left, and sends what the session wants sent. Returns `ready`.
     pub fn begin(&mut self, t_ns: u64) -> bool {
+        self.clock_ns = self.clock_ns.max(t_ns);
         let Some(session) = self.session.as_mut() else {
             return true;
         };
@@ -819,7 +1039,17 @@ impl Transport {
         pose: Pose,
         fix: Fix,
     ) -> Result<i64, Refusal> {
+        self.clock_ns = self.clock_ns.max(t_ns);
         if !self.ready {
+            let state = self.session.as_ref().map(|session| session.state);
+            self.advise("send_input", Some(Refusal::NotReady), || {
+                format!(
+                    "send_input refused ({}): this device is not play-ready (session state \
+                     {state:?}). Inputs unlock at on_join_ready; an input made before then \
+                     is not queued.",
+                    Refusal::NotReady.meaning()
+                )
+            });
             return Err(Refusal::NotReady);
         }
         while self
@@ -830,6 +1060,18 @@ impl Transport {
             self.recent_inputs.pop_front();
         }
         if self.recent_inputs.len() >= self.config.max_events_per_s {
+            let (sent, max) = (self.recent_inputs.len(), self.config.max_events_per_s);
+            let waited = (t_ns.saturating_sub(onset_ns)) as f64 * 1e-6;
+            self.advise("send_input", Some(Refusal::LedgerFull), || {
+                format!(
+                    "send_input refused ({}): {sent} inputs went out in the last second and \
+                     max_events_per_s is {max}. Call again at the next opportunity; this \
+                     input has already waited {waited:.1} ms of its 100 ms bound. If inputs \
+                     arrive this fast in normal play, raise max_events_per_s together with \
+                     urgent_reserve_bits (see TransportConfig::review).",
+                    Refusal::LedgerFull.meaning()
+                )
+            });
             return Err(Refusal::LedgerFull);
         }
         self.recent_inputs.push_back(t_ns);
@@ -847,6 +1089,14 @@ impl Transport {
         pose: Pose,
         fix: Fix,
     ) -> Result<ItemId, Refusal> {
+        self.clock_ns = self.clock_ns.max(t_ns);
+        if self.session.is_none() {
+            self.advise("place_marker", Some(Refusal::NotMember), || {
+                "place_marker refused: this transport was built with a preset index and no \
+                 session, and markers belong to a session. Give Transport::new a Session."
+                    .to_string()
+            });
+        }
         let session = self.session.as_ref().ok_or(Refusal::NotMember)?;
         session.may_place()?;
         let wire = self.create_event(onset_ns, t_ns, true, pose, fix);
@@ -862,6 +1112,14 @@ impl Transport {
 
     /// HICD 5.3 `delete_marker`: sent urgently and kept as the marker's tombstone.
     pub fn delete_marker(&mut self, target: ItemId, t_ns: u64) -> Result<(), Refusal> {
+        self.clock_ns = self.clock_ns.max(t_ns);
+        if self.session.is_none() {
+            self.advise("delete_marker", Some(Refusal::NotMember), || {
+                "delete_marker refused: this transport was built with a preset index and no \
+                 session, and markers belong to a session. Give Transport::new a Session."
+                    .to_string()
+            });
+        }
         let session = self.session.as_mut().ok_or(Refusal::NotMember)?;
         let frame = session.delete_marker(target, t_ns)?;
         self.queue_urgent(frame.wire, frame.kind, frame.sequence, false);
@@ -930,6 +1188,8 @@ impl Transport {
         }
         self.copies = waiting;
         self.tick += 1;
+        self.clock_ns = self.clock_ns.max(t_ns);
+        self.report_refused(t_ns);
         if !self.ready {
             self.repair_requests.clear();
             self.resends.clear();

@@ -15,6 +15,12 @@
 //!              8.6, 8.7, 9); the lobby, `start_match`, admission by policy, and the cell
 //!              session's vote and self-close (ICD 15, HICD 4.11 to 4.13).
 //!   ledger     the NET-002 rolling ledger and its admission rules (ICD 7).
+//!
+//! When something is refused, deferred or times out, the library says why: drain
+//! `Transport::take_diagnostics` and log it. Each `api::Diagnostic` gives the numbers and
+//! names the setting to change. `TransportConfig::review` checks a configuration before
+//! anything is sent, and `Session::succession_fault` explains a voting session that will
+//! not start.
 
 pub mod api;
 pub mod ledger;

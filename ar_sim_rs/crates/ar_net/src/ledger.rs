@@ -49,6 +49,56 @@ pub struct Ledger {
     pub violations: u64,
 }
 
+/// Which of the ledger's three rules refused a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rule {
+    /// The rolling second would pass the limit.
+    Limit,
+    /// Traffic that is not urgent would eat into the urgent reserve.
+    UrgentReserve,
+    /// State or control would eat into the repair share.
+    RepairShare,
+}
+
+/// Why the ledger refused a frame: the rule, what the frame asked, and how much of what
+/// that rule allows is already spent in this rolling second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shortfall {
+    pub rule: Rule,
+    pub asked: u64,
+    pub used: u64,
+    pub allowed: u64,
+}
+
+impl std::fmt::Display for Shortfall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Shortfall {
+            asked,
+            used,
+            allowed,
+            ..
+        } = self;
+        match self.rule {
+            Rule::Limit => write!(
+                f,
+                "the rolling second already carries {used} of its {allowed} bits (limit_bits) \
+                 and the frame needs {asked}"
+            ),
+            Rule::UrgentReserve => write!(
+                f,
+                "traffic other than urgent has used {used} of the {allowed} bits open to it \
+                 (limit_bits less urgent_reserve_bits) and the frame needs {asked}"
+            ),
+            Rule::RepairShare => write!(
+                f,
+                "state and control have used {used} of the {allowed} bits open to them \
+                 (limit_bits less urgent_reserve_bits less repair_share_bits) and the frame \
+                 needs {asked}"
+            ),
+        }
+    }
+}
+
 /// The rolling second.
 const WINDOW_NS: u64 = 1_000_000_000;
 
@@ -78,19 +128,40 @@ impl Ledger {
 
     /// Whether a frame of `bits` in `class` may start now.
     pub fn admits(&mut self, now_ns: u64, bits: u64, class: Class) -> bool {
+        self.shortfall(now_ns, bits, class).is_none()
+    }
+
+    /// The rule that refuses a frame of `bits` in `class` now, with the bits behind it;
+    /// None if the frame may start.
+    pub fn shortfall(&mut self, now_ns: u64, bits: u64, class: Class) -> Option<Shortfall> {
         self.expire(now_ns);
         let total: u64 = self.spent.iter().sum();
         let non_urgent = total - self.spent[Class::Urgent as usize];
         let others = non_urgent - self.spent[Class::Repair as usize];
         let below_urgent_reserve = self.limit_bits.saturating_sub(self.urgent_reserve_bits);
         let below_repair_share = below_urgent_reserve.saturating_sub(self.repair_share_bits);
-        // Every class: the rolling second stays within the limit.
-        total + bits <= self.limit_bits
+        let short = |rule, used, allowed| {
+            Some(Shortfall {
+                rule,
+                asked: bits,
+                used,
+                allowed,
+            })
+        };
+        if total + bits > self.limit_bits {
+            // Every class: the rolling second stays within the limit.
+            short(Rule::Limit, total, self.limit_bits)
+        } else if class != Class::Urgent && non_urgent + bits > below_urgent_reserve {
             // All but urgent: the urgent reserve stays free.
-            && (class == Class::Urgent || non_urgent + bits <= below_urgent_reserve)
+            short(Rule::UrgentReserve, non_urgent, below_urgent_reserve)
+        } else if !matches!(class, Class::Urgent | Class::Repair)
+            && others + bits > below_repair_share
+        {
             // State and control: the repair share stays free as well.
-            && (matches!(class, Class::Urgent | Class::Repair)
-                || others + bits <= below_repair_share)
+            short(Rule::RepairShare, others, below_repair_share)
+        } else {
+            None
+        }
     }
 
     /// Charges a frame that started now.

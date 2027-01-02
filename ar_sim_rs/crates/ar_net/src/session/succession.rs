@@ -188,21 +188,63 @@ impl Succession {
 impl Session {
     /// Start from a trusted, ordered roster in an empty session. The founder is first.
     /// A later joiner uses the same genesis list and calls request_join normally.
+    /// Why `with_succession` (and the durable constructors) would refuse this configuration
+    /// as CAPABILITY, in words a developer can act on; None if it is sound. A constructor
+    /// has no session to hold a diagnostic, so ask here when one fails.
+    pub fn succession_fault(config: &SessionConfig, initial: &[Uid]) -> Option<String> {
+        let Some(me) = parse_uid(&config.uid) else {
+            return Some(format!(
+                "SessionConfig::uid is {:?}; a voting session needs eight hex digits, because \
+                 a ballot names its owner by that number",
+                config.uid
+            ));
+        };
+        let roster: Vec<_> = initial.iter().map(|u| u.0).collect();
+        if !(5..=64).contains(&config.capacity) {
+            return Some(format!(
+                "SessionConfig::capacity is {}; a voting session takes 5 to 64, since five \
+                 seats vote and a roster index fits in six bits of a ballot",
+                config.capacity
+            ));
+        }
+        if !(5..=config.capacity as usize).contains(&roster.len()) {
+            return Some(format!(
+                "the starting roster has {} members; it needs at least 5 to fill the voting \
+                 seats and at most the capacity of {}",
+                roster.len(),
+                config.capacity
+            ));
+        }
+        if roster.iter().collect::<BTreeSet<_>>().len() != roster.len() {
+            return Some(format!(
+                "the starting roster names an identifier twice: {roster:08x?}. Every device \
+                 must hold the same roster of distinct identifiers in the same order"
+            ));
+        }
+        if config.leader != (roster[0] == me) {
+            return Some(format!(
+                "SessionConfig::leader is {} but this device ({me:08x}) {} the roster's first \
+                 member ({:08x}); only the first member starts as writer, and it must say so",
+                config.leader,
+                if roster[0] == me { "is" } else { "is not" },
+                roster[0]
+            ));
+        }
+        None
+    }
+
     pub fn with_succession(
         config: SessionConfig,
         utc_base_us: i64,
         initial: &[Uid],
         now: u64,
     ) -> Result<Self, Refusal> {
-        let me = parse_uid(&config.uid).ok_or(Refusal::Capability)?;
-        let roster: Vec<_> = initial.iter().map(|u| u.0).collect();
-        if !(5..=64).contains(&config.capacity)
-            || !(5..=config.capacity as usize).contains(&roster.len())
-            || roster.iter().collect::<BTreeSet<_>>().len() != roster.len()
-            || config.leader != (roster[0] == me)
-        {
+        // `Session::succession_fault` says which of these failed, in words.
+        if Self::succession_fault(&config, initial).is_some() {
             return Err(Refusal::Capability);
         }
+        let me = parse_uid(&config.uid).ok_or(Refusal::Capability)?;
+        let roster: Vec<_> = initial.iter().map(|u| u.0).collect();
         let mut s = Self::new(config, utc_base_us);
         s.config.uid = format!("{me:08x}");
         s.roster = roster.iter().map(|u| format!("{u:08x}")).collect();
@@ -269,10 +311,21 @@ impl Session {
         out: &mut Vec<Outgoing>,
     ) -> Result<(), Refusal> {
         if !self.is_leader() {
-            return Err(Refusal::NotLeader);
+            let why = format!(
+                "a change to the session record needs the writer, and this device ({}) is \
+                 not it; the writer changes by election, so act on on_leadership_changed",
+                self.config.uid
+            );
+            return Err(self.refuse("record_change", Refusal::NotLeader, why));
         }
         if self.authority_pending() {
-            return Err(Refusal::NotReady);
+            let why = format!(
+                "a change already awaits its votes at revision {}, and one goes at a time. \
+                 It resolves inside the round limit (SILENCE, 650 ms); retry when \
+                 authority_pending() is false",
+                self.revision + 1
+            );
+            return Err(self.refuse("record_change", Refusal::NotReady, why));
         }
         self.begin_round(Some(value), now, out)
     }
@@ -283,9 +336,20 @@ impl Session {
         now: u64,
         out: &mut Vec<Outgoing>,
     ) -> Result<(), Refusal> {
-        let me = self.index().ok_or(Refusal::NotMember)? as usize;
+        let Some(me) = self.index().map(|index| index as usize) else {
+            let why = format!(
+                "a vote needs a roster index to own its ballot, and this device is {:?}",
+                self.state
+            );
+            return Err(self.refuse("record_change", Refusal::NotMember, why));
+        };
+        let spent = "the 64-bit ballot space is exhausted; start a new session";
+        let highest = self.succession.as_ref().unwrap().highest;
+        if highest.checked_add(64).is_none() {
+            return Err(self.refuse("record_change", Refusal::TooLate, spent.to_string()));
+        }
         let s = self.succession.as_mut().unwrap();
-        let ballot = (s.highest.checked_add(64).ok_or(Refusal::TooLate)? & !63) | me as u64;
+        let ballot = ((highest + 64) & !63) | me as u64;
         let stage = if edit.is_some() || s.recover_writer {
             Stage::Prepare
         } else {
@@ -304,7 +368,13 @@ impl Session {
             }
         });
         if !s.recover_writer && !s.valid(&value, self.config.capacity, ballot) {
-            return Err(Refusal::Capability);
+            let why = format!(
+                "no voter would accept this change. A revision makes exactly one change: \
+                 one admission, one departure or readmission, one seat or marker edit, a \
+                 close, or an election; none may pass the capacity of {} or follow a close",
+                self.config.capacity
+            );
+            return Err(self.refuse("record_change", Refusal::Capability, why));
         }
         s.highest = ballot;
         s.round = Some(Round {
@@ -317,12 +387,14 @@ impl Session {
             sent: now,
         });
         // Even a non-voting proposer must never reuse this ballot after a crash.
+        let unsaved = "the ballot could not be written to the durable store, so the round \
+                       was not started; read Session::storage_error() and stop this instance";
         if !self.checkpoint() {
-            return Err(Refusal::NotReady);
+            return Err(self.refuse("record_change", Refusal::NotReady, unsaved.to_string()));
         }
         self.send_round(now, out);
         if self.storage_error.is_some() {
-            return Err(Refusal::NotReady);
+            return Err(self.refuse("record_change", Refusal::NotReady, unsaved.to_string()));
         }
         Ok(())
     }
@@ -936,13 +1008,21 @@ impl Session {
         let mut d = self.succession.as_ref().unwrap().committed.clone();
         if index == d.roster.len() {
             if index >= 64 {
-                return Err(Refusal::RosterFull);
+                let why = "the roster has issued all 64 indices. An index is never reused, \
+                           so a session admits at most 64 distinct devices over its life; \
+                           start a new session"
+                    .to_string();
+                return Err(self.refuse("admit_join", Refusal::RosterFull, why));
             }
             d.roster.push(uid);
         } else {
             d.departed &= !(1 << index);
         }
-        d.epoch = d.epoch.checked_add(1).ok_or(Refusal::TooLate)?;
+        let Some(epoch) = d.epoch.checked_add(1) else {
+            let why = "the membership epoch has reached its 32-bit limit; start a new session";
+            return Err(self.refuse("admit_join", Refusal::TooLate, why.to_string()));
+        };
+        d.epoch = epoch;
         self.propose(d, now, out)?;
         Ok(MemberIndex(index as u32))
     }

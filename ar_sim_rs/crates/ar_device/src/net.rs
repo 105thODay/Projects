@@ -540,6 +540,14 @@ impl Wire {
     }
 }
 
+/// Why the session refused the call just made: the library's own words for the developer.
+fn why(session: &mut Session) -> String {
+    match session.take_diagnostics().pop() {
+        Some(diagnostic) => diagnostic.to_string(),
+        None => "the session refused a call and gave no reason".to_string(),
+    }
+}
+
 /// The avatar the harness moves: a slow circle, offset by the roster index.
 fn avatar(t_ns: u64, index: i32) -> Avatar {
     let phase = t_ns as f64 * 1e-9;
@@ -651,8 +659,13 @@ pub fn run(args: &Args) -> Result<(), String> {
                 }
                 .map_err(|e| format!("authority storage {}: {e}", dir.display()))?
             } else if let Some(initial) = &s.succession {
-                Session::with_succession(cfg, utc_base_us, initial, 0)
-                    .map_err(|r| format!("invalid succession roster: {r}"))?
+                let fault = Session::succession_fault(&cfg, initial);
+                Session::with_succession(cfg, utc_base_us, initial, 0).map_err(|r| {
+                    format!(
+                        "succession= cannot start ({r}): {}",
+                        fault.unwrap_or_default()
+                    )
+                })?
             } else {
                 Session::new(cfg, utc_base_us)
             })
@@ -754,6 +767,10 @@ pub fn run(args: &Args) -> Result<(), String> {
         session,
     );
     let io = |error: std::io::Error| format!("log: {error}");
+    // What the library wants a developer to know goes to its own file, one line each, so
+    // the two CSV logs keep their formats.
+    let mut advice = open_log(format!("diag_{log_id}.log"))?;
+    let mut advised: BTreeMap<&'static str, u64> = Default::default();
 
     let seed =
         config.seed ^ (u64::from(fnv1a(uid.as_bytes()) as u32) << 32) ^ (log_id as u64) ^ 0x5EED;
@@ -802,13 +819,11 @@ pub fn run(args: &Args) -> Result<(), String> {
         let calls = transport.session_call(|s, out| -> Result<Vec<String>, String> {
             if close_at.is_some_and(|at| now >= at) && s.is_leader() && !s.authority_pending() {
                 close_at = None;
-                s.close_session(now, out)
-                    .map_err(|refusal| format!("close_session refused: {refusal}"))?;
+                s.close_session(now, out).map_err(|_| why(s))?;
             }
             if join_at.is_some_and(|at| now >= at) {
                 join_at = None;
-                s.request_join(now)
-                    .map_err(|refusal| format!("request_join refused: {refusal}"))?;
+                s.request_join(now).map_err(|_| why(s))?;
             }
             // A leave waits until this device is a member, as a person would.
             if leave_at.is_some_and(|at| now >= at) && s.leave_session().is_ok() {
@@ -816,8 +831,7 @@ pub fn run(args: &Args) -> Result<(), String> {
             }
             if rejoin_at.is_some_and(|at| now >= at) && s.leaving_now() {
                 rejoin_at = None;
-                s.request_join(now)
-                    .map_err(|refusal| format!("request_join refused: {refusal}"))?;
+                s.request_join(now).map_err(|_| why(s))?;
             }
             let mut rows = Vec::new();
             for indication in s.take_indications() {
@@ -943,7 +957,12 @@ pub fn run(args: &Args) -> Result<(), String> {
 
         transport.finish(now);
         wire.put(&mut transport).map_err(io)?;
+        for diagnostic in transport.take_diagnostics() {
+            *advised.entry(diagnostic.what).or_default() += 1;
+            writeln!(advice, "{diagnostic}").map_err(io)?;
+        }
     }
+    advice.flush().map_err(io)?;
 
     stop.store(true, Ordering::Relaxed);
     if let Some(s) = transport.session_mut() {
@@ -993,6 +1012,7 @@ pub fn run(args: &Args) -> Result<(), String> {
             "from_non_members": stats.not_member,
             "session": transport.session().map(|s| s.summary()),
             "indications": indications,
+            "diagnostics": advised,
             "cpu_pct_of_one_core": cpu_ns().map(|ns| ns as f64 / config.duration_ns as f64 * 100.0),
         })
     );

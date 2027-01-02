@@ -52,8 +52,8 @@ use cot_draft::{
 };
 
 use crate::api::{
-    Admission, AdmissionPolicy, CellId, Dissolved, Indication, MarkerChange, MemberIndex, Profile,
-    Refusal, RosterEntry, Uid, CELL_PLAYERS, GROUP_PLAYERS,
+    Admission, AdmissionPolicy, CellId, Diagnostic, Dissolved, Indication, MarkerChange,
+    MemberIndex, Profile, Refusal, RosterEntry, Uid, CELL_PLAYERS, GROUP_PLAYERS,
 };
 use crate::ledger::Class;
 
@@ -302,6 +302,12 @@ pub struct Session {
     /// Since when too few participants have been transmitting, and the seconds left that
     /// the application was last told.
     quiet_since: Option<(u64, u32)>,
+
+    /// What a developer should know, until `take_diagnostics` (see `api::Diagnostic`). A
+    /// check that only reads the session (`may_place`) can still add one.
+    diagnostics: std::cell::RefCell<Vec<Diagnostic>>,
+    /// The newest time the caller gave, to date a diagnostic raised by a call that takes none.
+    clock_ns: u64,
 }
 
 /// A uid's eight hex digits as a number.
@@ -345,6 +351,11 @@ impl Session {
     /// The log notes made since the last call, oldest first.
     pub fn take_notes(&mut self) -> Vec<Note> {
         std::mem::take(&mut self.notes)
+    }
+
+    /// What a developer should know since the last call, oldest first (`api::Diagnostic`).
+    pub fn take_diagnostics(&mut self) -> Vec<Diagnostic> {
+        std::mem::take(self.diagnostics.get_mut())
     }
 
     /// The indications raised since the last call, oldest first (HICD section 6).
@@ -498,6 +509,106 @@ impl Session {
 
     fn note(&mut self, what: &'static str, a: i64, b: i64, c: i64) {
         self.notes.push(Note { what, a, b, c });
+        if let Some(message) = self.explain_note(what, a, b, c) {
+            self.advise(what, message);
+        }
+    }
+
+    /// Records why a call is refused, for the developer, and hands back the code to return.
+    pub(in crate::session) fn refuse(
+        &self,
+        call: &'static str,
+        refusal: Refusal,
+        why: String,
+    ) -> Refusal {
+        self.diagnostics.borrow_mut().push(Diagnostic {
+            t_ns: self.clock_ns,
+            refusal: Some(refusal),
+            what: call,
+            message: format!("{call} refused ({}): {why}", refusal.meaning()),
+        });
+        refusal
+    }
+
+    /// Records something a developer should know that no call returned.
+    pub(in crate::session) fn advise(&self, what: &'static str, message: String) {
+        self.diagnostics.borrow_mut().push(Diagnostic {
+            t_ns: self.clock_ns,
+            refusal: None,
+            what,
+            message,
+        });
+    }
+
+    /// The leader or, in a cell session, the writer, as a developer would name it.
+    fn office(&self) -> String {
+        let role = if self.succession.is_some() {
+            "writer"
+        } else {
+            "leader"
+        };
+        match &self.leader_uid {
+            Some(uid) => format!("the {role} is {uid}; this device is {}", self.config.uid),
+            None => format!("no {role} is known yet; this device is {}", self.config.uid),
+        }
+    }
+
+    /// The notes that mean something went wrong or ran out, in words, with what to change.
+    /// Every note still goes to the log as a row; these also reach the developer.
+    fn explain_note(&self, what: &str, a: i64, b: i64, c: i64) -> Option<String> {
+        let timers = "the voting timers are constants in session/succession.rs (HEARTBEAT \
+                      200 ms, SILENCE 650 ms, DEFER 320 ms)";
+        let (present, capacity) = (self.present_mask().count_ones(), self.config.capacity);
+        Some(match what {
+            "leader_absent" => format!(
+                "no answer to this device's join request for {a} ms. Either the leader cannot \
+                 hear it, it cannot hear the leader, or nobody has admitted it. Check that \
+                 both devices use session {:#x} and the same group and port, and look for a \
+                 join_request indication on the leader.",
+                self.config.session
+            ),
+            "refused_join" if a == 1 => "a join request was ignored: the candidate does not \
+                 advertise TAK Protocol version 1 with extension 8206 (HICD 4.3)."
+                .to_string(),
+            "refused_join" if a == 2 => format!(
+                "the returning member at index {b} could not be readmitted: {present} members \
+                 are present and the capacity is {capacity}. Raise SessionConfig::capacity (at \
+                 most 8 in a single group, 64 in a cell session) or wait for a departure."
+            ),
+            "refused_join" if a == 3 => format!(
+                "a new candidate could not be admitted: {present} members are present and the \
+                 capacity is {capacity}. Raise SessionConfig::capacity (at most 8 in a single \
+                 group, 64 in a cell session) or wait for a departure."
+            ),
+            "refused_join" => "a join request arrived after the session closed.".to_string(),
+            "ready_by_timeout" => format!(
+                "this device became play-ready by the fallback, not by hearing: of {b} present \
+                 members with a lower index, it heard {c} summaries at the new epoch in the \
+                 {} ms it waited. The silent ones may be out of range, or their summaries \
+                 deferred (see their frames_deferred diagnostics). The wait is \
+                 SessionConfig::catchup_window_ns.",
+                a / 1_000_000
+            ),
+            "authority_timeout" => format!(
+                "a vote on revision {a} got fewer than three answers before its round ran \
+                 out, so nothing changed. Fewer than three voters are reachable, or the \
+                 ledger deferred their answers or this device's requests (look for \
+                 frames_deferred naming kind 15 on both sides). {timers}; the room kept for \
+                 votes is TransportConfig::authority_headroom."
+            ),
+            "authority_storage_error" => format!(
+                "the durable store failed at revision {a}: this device gave up its office and \
+                 can no longer vote. Read Session::storage_error() for the cause, stop this \
+                 instance, and restart it under the same identity only from an intact store \
+                 (Network Layer ICD 16.1)."
+            ),
+            "closed_quiet" => format!(
+                "the session closed itself on this device: two or fewer participants were \
+                 transmitting for {a} s. If the others were only out of range they keep \
+                 their session, and this device must ask to join again."
+            ),
+            _ => return None,
+        })
     }
 
     /// `t_ns` as UTC microseconds, for a time field on the wire.
@@ -711,18 +822,31 @@ impl Session {
         t_ns: u64,
         out: &mut Vec<Outgoing>,
     ) -> Result<MemberIndex, Refusal> {
+        let call = "admit_join";
         if !self.config.leader {
-            return Err(Refusal::NotLeader);
+            return Err(self.refuse(call, Refusal::NotLeader, self.office()));
         }
         if self.phase == Phase::Closed {
-            return Err(Refusal::SessionClosed);
+            let why = format!("the session closed at revision {}", self.revision);
+            return Err(self.refuse(call, Refusal::SessionClosed, why));
         }
-        if cell.is_some_and(|cell| cell != CellId(0)) {
-            return Err(Refusal::UnknownCell);
+        if let Some(cell) = cell.filter(|cell| *cell != CellId(0)) {
+            let why = format!(
+                "cell {} was named, and cells are not built: pass None or cell 0",
+                cell.0
+            );
+            return Err(self.refuse(call, Refusal::UnknownCell, why));
         }
         let asked = |uid: &&String| parse_uid(uid) == Some(candidate.0);
         let Some(uid) = self.pending_joins.iter().find(asked).cloned() else {
-            return Err(Refusal::Capability);
+            let why = format!(
+                "no join request from {:08x} is on hand, so its capability is unknown. \
+                 Requests on hand: {:?}. A request is consumed when answered and returns \
+                 with the candidate's next one, a second later. CAPABILITY stands in until \
+                 the HICD names a code for this (D-24)",
+                candidate.0, self.pending_joins
+            );
+            return Err(self.refuse(call, Refusal::Capability, why));
         };
         self.pending_joins.remove(&uid);
         let known = self.roster.iter().position(|member| *member == uid);
@@ -733,7 +857,12 @@ impl Session {
                 Some(index) => self.note("refused_join", 2, index as i64, 0),
                 None => self.note("refused_join", 3, 0, 0),
             }
-            return Err(Refusal::RosterFull);
+            let why = format!(
+                "{} members are present and SessionConfig::capacity is {}",
+                self.present_mask().count_ones(),
+                self.config.capacity
+            );
+            return Err(self.refuse(call, Refusal::RosterFull, why));
         }
         if self.succession.is_some() {
             return self.queue_admission(
@@ -876,6 +1005,7 @@ impl Session {
     /// A session draft heard on the air: a record, a join or catch-up request, a barrier, or
     /// a delete. A device outside the session ignores them all.
     pub fn on_draft(&mut self, draft: Draft, wire: &[u8], t_ns: u64, out: &mut Vec<Outgoing>) {
+        self.clock_ns = self.clock_ns.max(t_ns);
         let outside = matches!(self.state, State::Waiting | State::Left);
         if outside || draft.session() != self.config.session {
             return;
@@ -1119,12 +1249,22 @@ impl Session {
         t_ns: u64,
         out: &mut Vec<Outgoing>,
     ) -> Result<(), Refusal> {
+        let call = "start_match";
+        self.clock_ns = self.clock_ns.max(t_ns);
         if !self.config.leader {
-            return Err(Refusal::NotLeader);
+            return Err(self.refuse(call, Refusal::NotLeader, self.office()));
         }
         match self.phase {
-            Phase::Closed => return Err(Refusal::SessionClosed),
-            Phase::Match => return Err(Refusal::TooLate),
+            Phase::Closed => {
+                let why = format!("the session closed at revision {}", self.revision);
+                return Err(self.refuse(call, Refusal::SessionClosed, why));
+            }
+            Phase::Match => {
+                let why = "the match has already started; open a lobby with \
+                           Session::lobby to start one"
+                    .to_string();
+                return Err(self.refuse(call, Refusal::TooLate, why));
+            }
             Phase::Lobby => {}
         }
         // Too many for the profile is a full roster; too few has no code of its own yet
@@ -1136,11 +1276,22 @@ impl Session {
             Profile::SingleGroup => GROUP_PLAYERS,
             Profile::Cell => CELL_PLAYERS,
         };
+        let sizes = format!(
+            "{} members are present, and the {profile:?} profile takes {} to {}",
+            present.len(),
+            players.start(),
+            players.end()
+        );
         if present.len() as u32 > *players.end() {
-            return Err(Refusal::RosterFull);
+            let why = format!("{sizes}. Start a cell session, or have members leave");
+            return Err(self.refuse(call, Refusal::RosterFull, why));
         }
         if !players.contains(&(present.len() as u32)) {
-            return Err(Refusal::Capability);
+            let why = format!(
+                "{sizes}. Wait for more members, or start a single group (2 to 8). \
+                 CAPABILITY stands in until the HICD names a code for this (D-24)"
+            );
+            return Err(self.refuse(call, Refusal::Capability, why));
         }
         self.revision += 1;
         if profile == Profile::SingleGroup {
@@ -1154,7 +1305,12 @@ impl Session {
         for index in present {
             let Some(uid) = parse_uid(&self.roster[index]) else {
                 self.revision -= 1;
-                return Err(Refusal::Capability);
+                let why = format!(
+                    "member {index} has the identifier {:?}; a cell session needs eight hex \
+                     digits, because a ballot names its owner by that number",
+                    self.roster[index]
+                );
+                return Err(self.refuse(call, Refusal::Capability, why));
             };
             let hears = match Some(index as i32) == self.my_index {
                 true => self.lobby_heard.len() as u32,
@@ -1164,7 +1320,11 @@ impl Session {
         }
         if !CELL_PLAYERS.contains(&self.config.capacity) {
             self.revision -= 1;
-            return Err(Refusal::Capability);
+            let why = format!(
+                "SessionConfig::capacity is {}, and a cell session takes 5 to 64",
+                self.config.capacity
+            );
+            return Err(self.refuse(call, Refusal::Capability, why));
         }
         seats.sort();
         self.roster = seats.iter().map(|(_, uid)| format!("{uid:08x}")).collect();
@@ -1186,24 +1346,49 @@ impl Session {
         t_ns: u64,
         out: &mut Vec<Outgoing>,
     ) -> Result<(), Refusal> {
+        let call = "sponsor_join";
+        self.clock_ns = self.clock_ns.max(t_ns);
         if self.index().is_none() {
-            return Err(Refusal::NotMember);
+            let why = format!("this device is {:?}, not a member", self.state);
+            return Err(self.refuse(call, Refusal::NotMember, why));
         }
         if self.phase == Phase::Closed {
-            return Err(Refusal::SessionClosed);
+            let why = format!("the session closed at revision {}", self.revision);
+            return Err(self.refuse(call, Refusal::SessionClosed, why));
         }
         if !self.ready() {
-            return Err(Refusal::NotReady);
+            let why = "this device is admitted but not yet play-ready; wait for \
+                       on_join_ready"
+                .to_string();
+            return Err(self.refuse(call, Refusal::NotReady, why));
         }
         // No code yet says that the policy forbids the act, or that the candidate never
         // asked (HICD D-24).
         let uid = format!("{:08x}", candidate.0);
-        let sponsored = self.policy == Some(AdmissionPolicy::Sponsored);
-        if !sponsored || !self.pending_joins.contains(&uid) {
-            return Err(Refusal::Capability);
+        if self.policy != Some(AdmissionPolicy::Sponsored) {
+            let why = format!(
+                "the admission policy is {:?}, and only Sponsored takes a sponsor. The \
+                 party leader sets the policy in start_match. CAPABILITY stands in until \
+                 the HICD names a code for this (D-24)",
+                self.policy
+            );
+            return Err(self.refuse(call, Refusal::Capability, why));
+        }
+        if !self.pending_joins.contains(&uid) {
+            let why = format!(
+                "this device has heard no join request from {uid}. Candidates it has heard: \
+                 {:?}. A candidate asks once a second; sponsor it after on_join_request",
+                self.pending_joins
+            );
+            return Err(self.refuse(call, Refusal::Capability, why));
         }
         if self.present_mask().count_ones() >= self.config.capacity {
-            return Err(Refusal::RosterFull);
+            let why = format!(
+                "{} members are present and the capacity is {}",
+                self.present_mask().count_ones(),
+                self.config.capacity
+            );
+            return Err(self.refuse(call, Refusal::RosterFull, why));
         }
         if self.config.leader {
             // The writer sponsors in person: it proposes the admission itself.
@@ -1221,7 +1406,12 @@ impl Session {
     /// already asking, or already a member, is left as it is.
     pub fn request_join(&mut self, t_ns: u64) -> Result<(), Refusal> {
         match self.state {
-            State::Closed => return Err(Refusal::SessionClosed),
+            State::Closed => {
+                let why = "this device saw the session close; a closed session admits \
+                           nobody, so create or join another"
+                    .to_string();
+                return Err(self.refuse("request_join", Refusal::SessionClosed, why));
+            }
             State::Left => self.note("rejoining", 0, 0, 0),
             State::Waiting => {}
             State::Candidate | State::Admitted | State::Ready => return Ok(()),
@@ -1241,10 +1431,20 @@ impl Session {
             .index()
             .filter(|_| !self.config.leader || self.succession.is_some())
         else {
-            return Err(Refusal::NotMember);
+            let why = match self.index() {
+                Some(_) => "this device is the fixed leader of a single-group session, which \
+                            cannot leave: call close_session. NOT_MEMBER stands in until \
+                            the HICD names a code for this (D-24)"
+                    .to_string(),
+                None => format!("this device is {:?}, not a member", self.state),
+            };
+            return Err(self.refuse("leave_session", Refusal::NotMember, why));
         };
         if !self.mark_left(true) {
-            return Err(Refusal::NotReady);
+            let why = "the departure could not be written to the durable store, so this \
+                       device has not left; read Session::storage_error()"
+                .to_string();
+            return Err(self.refuse("leave_session", Refusal::NotReady, why));
         }
         if let Some(s) = self.succession.as_mut() {
             s.cancel_round();
@@ -1260,11 +1460,13 @@ impl Session {
     /// HICD 4.5 close_session. In automatic mode Ok queues a proposal. Only
     /// SessionDissolved confirms closure, including on the proposing writer.
     pub fn close_session(&mut self, t_ns: u64, out: &mut Vec<Outgoing>) -> Result<(), Refusal> {
+        self.clock_ns = self.clock_ns.max(t_ns);
         if !self.config.leader {
-            return Err(Refusal::NotLeader);
+            return Err(self.refuse("close_session", Refusal::NotLeader, self.office()));
         }
         if self.phase == Phase::Closed {
-            return Err(Refusal::SessionClosed);
+            let why = format!("the session already closed at revision {}", self.revision);
+            return Err(self.refuse("close_session", Refusal::SessionClosed, why));
         }
         if self.succession.is_some() {
             return self.queue_close(t_ns, out);
@@ -1282,14 +1484,49 @@ impl Session {
     /// HICD 5.2 `place_marker`, the check before the caller builds the marker: a member, with
     /// its marker controls unlocked, and room under the cap.
     pub fn may_place(&self) -> Result<(), Refusal> {
+        let call = "place_marker";
         if self.index().is_none() {
-            Err(Refusal::NotMember)
-        } else if !self.markers_ready() || self.in_lobby() {
-            Err(Refusal::NotReady)
+            let why = format!("this device is {:?}, not a member", self.state);
+            Err(self.refuse(call, Refusal::NotMember, why))
+        } else if self.in_lobby() {
+            let why = "the session is still a lobby; markers unlock at start_match".to_string();
+            Err(self.refuse(call, Refusal::NotReady, why))
+        } else if !self.markers_ready() {
+            Err(self.refuse(call, Refusal::NotReady, self.why_markers_locked()))
         } else if self.retained_count() >= self.config.marker_cap {
-            Err(Refusal::MarkerCap)
+            let why = format!(
+                "{} markers and {} tombstones fill SessionConfig::marker_cap of {}. A \
+                 tombstone keeps its marker's slot for the session, so deleting frees \
+                 nothing. A larger cap must still fit one catch-up: cap items of about \
+                 600 B each inside catchup_window_ns at catchup_bps",
+                self.markers.len(),
+                self.tombstones.len(),
+                self.config.marker_cap
+            );
+            Err(self.refuse(call, Refusal::MarkerCap, why))
         } else {
             Ok(())
+        }
+    }
+
+    /// Why the marker controls are still locked, for a diagnostic.
+    fn why_markers_locked(&self) -> String {
+        if self.store.is_some() {
+            return "the durable session has not yet confirmed this device's marker map \
+                    with the writer; wait for on_markers_ready"
+                .to_string();
+        }
+        match &self.barrier {
+            Some(barrier) => format!(
+                "this device still lacks {} of the {} items the snapshot barrier listed; it \
+                 asks the leader for them once a second. Wait for on_markers_ready",
+                self.missing().len(),
+                barrier.markers.len() + barrier.tombstones.len()
+            ),
+            None => "this device has heard no snapshot barrier yet, so it cannot know the \
+                     retained set is complete. The leader sends the barrier at the end of \
+                     each catch-up; wait for on_markers_ready"
+                .to_string(),
         }
     }
 
@@ -1310,17 +1547,37 @@ impl Session {
     /// HICD 5.3 `delete_marker`. Builds this member's delete of `target`, applies it locally,
     /// and returns it to send.
     pub fn delete_marker(&mut self, target: ItemId, t_ns: u64) -> Result<Outgoing, Refusal> {
+        let call = "delete_marker";
+        self.clock_ns = self.clock_ns.max(t_ns);
         if self.object_limit() != 0 {
-            return Err(Refusal::Capability);
+            let why = "this is a shared-objects session, where a delete is a voted \
+                       request: call request_tombstone"
+                .to_string();
+            return Err(self.refuse(call, Refusal::Capability, why));
         }
         let Some(deleter) = self.index() else {
-            return Err(Refusal::NotMember);
+            let why = format!("this device is {:?}, not a member", self.state);
+            return Err(self.refuse(call, Refusal::NotMember, why));
         };
-        if !self.markers_ready() || self.in_lobby() {
-            return Err(Refusal::NotReady);
+        if self.in_lobby() {
+            let why = "the session is still a lobby; markers unlock at start_match".to_string();
+            return Err(self.refuse(call, Refusal::NotReady, why));
+        }
+        if !self.markers_ready() {
+            return Err(self.refuse(call, Refusal::NotReady, self.why_markers_locked()));
         }
         if !self.markers.contains_key(&target) {
-            return Err(Refusal::UnknownMarker);
+            let why = format!(
+                "no live marker {}:{} among the {} this device holds; it {}",
+                target.owner,
+                target.sequence,
+                self.markers.len(),
+                match self.tombstones.contains_key(&target) {
+                    true => "was already deleted",
+                    false => "never arrived here, or the identifier is wrong",
+                }
+            );
+            return Err(self.refuse(call, Refusal::UnknownMarker, why));
         }
         self.delete_sequence += 1;
         let delete = MarkerDelete {
@@ -1341,6 +1598,7 @@ impl Session {
 
     /// Advances the session to `t_ns` and pushes the frames it wants sent now to `out`.
     pub fn tick(&mut self, t_ns: u64, out: &mut Vec<Outgoing>) {
+        self.clock_ns = self.clock_ns.max(t_ns);
         if self.succession.is_some() {
             self.authority_tick(t_ns, out);
         }

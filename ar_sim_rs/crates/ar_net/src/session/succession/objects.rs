@@ -103,15 +103,43 @@ impl Session {
     pub fn request_marker(&mut self, point: MarkerPoint) -> Result<ItemId, Refusal> {
         self.may_place()?;
         let actor = self.index().ok_or(Refusal::NotMember)?;
+        let intent = self
+            .succession
+            .as_ref()
+            .and_then(|s| s.objects.as_ref())
+            .map(|o| o.intent);
+        let why = match intent {
+            None => Some((
+                Refusal::Capability,
+                "this is not a shared-objects session; create it with \
+                 Session::shared_objects, or call place_marker"
+                    .to_string(),
+            )),
+            Some(Some(op)) => Some((
+                Refusal::NotReady,
+                format!(
+                    "this device already has a marker request outstanding ({}:{}), and one \
+                     goes at a time. It is retried every 300 ms until the voters decide; \
+                     watch pending_marker() and on_marker_changed",
+                    op.item.owner, op.item.sequence
+                ),
+            )),
+            Some(None) => None,
+        };
+        if let Some((refusal, why)) = why {
+            return Err(self.refuse("request_marker", refusal, why));
+        }
         let o = self
             .succession
             .as_mut()
             .and_then(|s| s.objects.as_mut())
             .ok_or(Refusal::Capability)?;
-        if o.intent.is_some() {
-            return Err(Refusal::NotReady);
-        }
-        o.sequence = o.sequence.checked_add(1).ok_or(Refusal::TooLate)?;
+        let Some(sequence) = o.sequence.checked_add(1) else {
+            let why = "this device has used every marker sequence number; start a new session";
+            return Err(self.refuse("request_marker", Refusal::TooLate, why.to_string()));
+        };
+        let o = self.succession.as_mut().unwrap().objects.as_mut().unwrap();
+        o.sequence = sequence;
         let item = ItemId {
             owner: actor,
             sequence: o.sequence,
@@ -126,35 +154,55 @@ impl Session {
 
     /// Any admitted peer can request deletion of an existing live point.
     pub fn request_tombstone(&mut self, item: ItemId) -> Result<(), Refusal> {
-        let actor = self.index().ok_or(Refusal::NotMember)? as u8;
+        let Some(actor) = self.index().map(|index| index as u8) else {
+            let why = format!("this device is {:?}, not a member", self.state);
+            return Err(self.refuse("request_tombstone", Refusal::NotMember, why));
+        };
         if !self.markers_ready() {
-            return Err(Refusal::NotReady);
+            let why = "the writer has not yet confirmed this device's marker map; wait for \
+                       on_markers_ready"
+                .to_string();
+            return Err(self.refuse("request_tombstone", Refusal::NotReady, why));
         }
         let op = MarkerEdit {
             actor,
             item,
             point: None,
         };
-        let s = self
-            .succession
-            .as_ref()
-            .filter(|s| s.objects.is_some())
-            .ok_or(Refusal::Capability)?;
+        let Some(s) = self.succession.as_ref().filter(|s| s.objects.is_some()) else {
+            let why = "this is not a shared-objects session; create it with \
+                       Session::shared_objects, or call delete_marker"
+                .to_string();
+            return Err(self.refuse("request_tombstone", Refusal::Capability, why));
+        };
         if !s.valid_edit(op) {
-            return Err(Refusal::UnknownMarker);
+            let why = format!(
+                "marker {}:{} is not live in the committed map: it was never granted, or \
+                 it is already a tombstone",
+                item.owner, item.sequence
+            );
+            return Err(self.refuse("request_tombstone", Refusal::UnknownMarker, why));
         }
         self.start_edit(op)
     }
 
     fn start_edit(&mut self, op: MarkerEdit) -> Result<(), Refusal> {
         let o = self.succession.as_mut().unwrap().objects.as_mut().unwrap();
-        if o.intent.is_some() {
-            return Err(Refusal::NotReady);
+        if let Some(op) = o.intent {
+            let why = format!(
+                "this device already has a marker request outstanding ({}:{}), and one goes \
+                 at a time; watch pending_marker() and on_marker_changed",
+                op.item.owner, op.item.sequence
+            );
+            return Err(self.refuse("marker_request", Refusal::NotReady, why));
         }
         o.intent = Some(op);
         o.next = 0;
         if !self.checkpoint() {
-            return Err(Refusal::NotReady);
+            let why = "the request could not be written to the durable store, so it was \
+                       not sent; read Session::storage_error() and stop this instance"
+                .to_string();
+            return Err(self.refuse("marker_request", Refusal::NotReady, why));
         }
         Ok(())
     }

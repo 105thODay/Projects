@@ -13,6 +13,9 @@
 //!      avatar state) and the repair traffic;
 //!   6. `take_trace`: every frame to put on the air, in order, and a record of everything
 //!      else that happened, for the caller's log.
+//!   7. `take_deliveries`: what arrived for the renderer, into the caller's buffer; and
+//!      `take_indications` and `take_diagnostics`. A host that stops draining loses the
+//!      oldest entries at each queue's limit, counted in `usage`.
 //!
 //! What the transport does on its own: it sends each urgent frame on three consecutive
 //! opportunities; it keeps every event it created and resends one on request; it finds the

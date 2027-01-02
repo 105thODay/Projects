@@ -120,6 +120,11 @@ impl Session {
             }
             return;
         }
+        // The moment it gets a seat, a device asks for the map it was denied as a
+        // candidate: the wait it served as a candidate does not count against it.
+        if seated && !std::mem::replace(&mut s.seated, seated) {
+            s.next_fetch = now;
+        }
         if s.map_withheld && seated && now >= s.next_fetch {
             self.fetch(now, out);
         }

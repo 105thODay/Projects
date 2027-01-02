@@ -16,6 +16,24 @@
 //!              session's vote and self-close (ICD 15, HICD 4.11 to 4.13).
 //!   ledger     the NET-002 rolling ledger and its admission rules (ICD 7).
 //!
+//! What an application reads each frame, all by draining into its own hands:
+//!
+//!   `Transport::take_deliveries`  each input once and each member's newest pose
+//!   `Transport::take_indications` what changed: the roster, readiness, markers, what this
+//!                                 device may do (`api::Capabilities`), the outcome of a
+//!                                 request, why a join waits
+//!   `Transport::take_diagnostics` why something was refused, deferred or timed out
+//!
+//! And what it may ask at any time: `Session::capabilities` (what this device may do),
+//! `Session::authority` (who holds the writer's office, and how fresh the evidence is),
+//! `Session::seats` (who can still join), `Session::lobby_status` (who hears whom),
+//! `Transport::pacing` (what the next admission costs) and `Transport::usage` (what is
+//! held and what was discarded). Every queue has a limit in `api`.
+//!
+//! A call that is refused changes nothing. A request that is accepted has not succeeded:
+//! success is a committed revision, reported by `on_request_outcome` or
+//! `on_roster_changed`, never a device's own belief that it is the writer.
+//!
 //! When something is refused, deferred or times out, the library says why: drain
 //! `Transport::take_diagnostics` and log it. Each `api::Diagnostic` gives the numbers and
 //! names the setting to change. `TransportConfig::review` checks a configuration before

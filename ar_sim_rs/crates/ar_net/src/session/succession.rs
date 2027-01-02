@@ -73,6 +73,8 @@ pub(super) struct Succession {
     // This device has no seat yet, so it holds no marker map: only an admitted member may
     // receive or keep one (Decided 2 January 2027). It follows the vote without the map.
     map_withheld: bool,
+    // This device held a seat at the last tick.
+    seated: bool,
     first_fetch: Option<u64>,
     // When a majority of voters last answered one of this device's rounds.
     last_quorum: Option<u64>,
@@ -109,6 +111,7 @@ impl Succession {
             next_header: 0,
             next_parts: 0,
             map_withheld: false,
+            seated: false,
             first_fetch: None,
             last_quorum: None,
             outcomes: VecDeque::new(),

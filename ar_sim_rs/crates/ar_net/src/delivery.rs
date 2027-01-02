@@ -26,6 +26,10 @@ pub(crate) enum Heard {
 #[derive(Default)]
 struct Window {
     floor: i64,
+    // Durable owners use disjoint blocks. Volatile owners can only infer
+    // restarts from a strictly advancing onset clock.
+    block: Option<i64>,
+    retired_onset: Option<i64>,
     seen: BTreeSet<i64>,
     /// The newest onset heard, and the highest sequence, to tell a restart from a repeat.
     newest_onset_us: i64,
@@ -80,19 +84,45 @@ impl Inbox {
         window
             .asked
             .extend(sequences.iter().copied().filter(|s| *s > window.floor));
+        while window.asked.len() > RECEIVE_WINDOW {
+            window.asked.pop_first();
+        }
+    }
+
+    /// Advance once on either an input or a summary. Never roll back an
+    /// owner or ask for the unused tail of the previous allocation.
+    pub(crate) fn advance_block(&mut self, owner: usize, base: i64) -> bool {
+        let w = &mut self.windows[owner];
+        if let Some(old) = w.block {
+            if old >= base {
+                return old == base;
+            }
+        }
+        *w = Window {
+            floor: base,
+            block: Some(base),
+            ..Default::default()
+        };
+        true
     }
 
     /// Files an event of `owner`. Returns what it was and whether it answered a repair.
     pub(crate) fn event(&mut self, owner: usize, sequence: i64, onset_us: i64) -> (Heard, bool) {
         let window = &mut self.windows[owner];
+        if window.retired_onset.is_some_and(|t| onset_us <= t) {
+            return (Heard::Duplicate, false);
+        }
         let repaired = window.asked.remove(&sequence);
         if sequence <= window.floor || window.seen.contains(&sequence) {
             // The same sequence with a later onset than anything heard is a new run of
             // the owner, not a repeat: a repeat carries its first onset.
-            if onset_us <= window.newest_onset_us {
+            if window.block.is_some() || onset_us <= window.newest_onset_us {
                 return (Heard::Duplicate, repaired);
             }
-            *window = Window::default();
+            *window = Window {
+                retired_onset: Some(window.newest_onset_us),
+                ..Default::default()
+            };
             let window = &mut self.windows[owner];
             window.seen.insert(sequence);
             (window.newest_onset_us, window.highest) = (onset_us, sequence);
@@ -128,13 +158,13 @@ impl Inbox {
     }
 
     /// Files an avatar state. False if it is no newer than the member's last: a reordered
-    /// or repeated frame. A lower sequence with a later sample time is a restarted sender.
-    pub(crate) fn state(&mut self, sample: AvatarSample) -> bool {
+    /// or repeated frame. Only volatile senders can restart with a lower sequence and later time.
+    pub(crate) fn state(&mut self, durable: bool, sample: AvatarSample) -> bool {
         let Some(track) = self.tracks.get_mut(sample.member.0 as usize) else {
             return false;
         };
         if let Some(last) = track.history.back() {
-            if sample.sequence <= last.sequence && sample.sample.0 <= last.sample.0 {
+            if sample.sequence <= last.sequence && (durable || sample.sample.0 <= last.sample.0) {
                 return false;
             }
             if sample.sequence <= last.sequence {
@@ -232,4 +262,20 @@ mod tests {
         // The other owner's window is its own.
         assert_eq!(inbox.event(1, 1, 5).0, Heard::New);
     }
+}
+
+#[test]
+fn bounded_repair_history_and_new_boot_floor() {
+    let mut inbox = Inbox::new(2);
+    assert!(inbox.advance_block(1, 0));
+    for n in 1..=4096 {
+        inbox.asked(1, &[n]);
+    }
+    assert_eq!(inbox.windows[1].asked.len(), RECEIVE_WINDOW);
+    assert!(inbox.advance_block(1, 1_000_000));
+    assert!(!inbox.advance_block(1, 0));
+    assert!(inbox.has(1, 999_999));
+    assert!(inbox.windows[1].asked.is_empty());
+    assert_eq!(inbox.event(1, 1_000_001, 100).0, Heard::New);
+    assert_eq!(inbox.event(1, 1_000_001, 200).0, Heard::Duplicate);
 }

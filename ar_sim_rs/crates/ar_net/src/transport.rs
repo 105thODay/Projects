@@ -50,6 +50,10 @@ const MAX_REPAIR_LIST: usize = 32;
 const RESEATED_SEED: u64 = 0x5EA7_ED00_C311_0001;
 /// How far below an owner's newest complete event the search for gaps reaches.
 const GAP_SEARCH: i64 = 512;
+// Each shared-object boot owns base+1 .. base+999999. The base
+// itself is the summary before the first completed event.
+const INPUT_BLOCK: i64 = 1_000_000;
+pub(crate) const INPUT_BOOTS: u64 = (MARKER_LOCAL_BASE / INPUT_BLOCK) as u64;
 /// An event is resent at most this often, however many ask.
 const RESEND_HOLDOFF_NS: u64 = 100_000_000;
 const SECOND_NS: u64 = 1_000_000_000;
@@ -346,9 +350,11 @@ pub struct Transport {
     last_index: Option<i32>,
     was_leaving: bool,
     avatar: Option<Avatar>,
+    avatar_sample_ns: Option<u64>,
 
     // Its own events.
     event_sequence: i64,
+    input_base: Option<i64>,
     state_sequence: i64,
     /// Every event it created, as sent, to resend on request.
     events: HashMap<i64, Arc<Vec<u8>>>,
@@ -409,6 +415,10 @@ impl Transport {
             what: "config_review",
             message,
         });
+        let input_base = session
+            .as_ref()
+            .and_then(Session::input_boot)
+            .map(|boot| boot as i64 * INPUT_BLOCK);
         Transport {
             other_seating,
             codec,
@@ -423,10 +433,12 @@ impl Transport {
             last_index: None,
             was_leaving: false,
             avatar: None,
-            event_sequence: 0,
+            avatar_sample_ns: None,
+            input_base,
+            event_sequence: input_base.unwrap_or(0),
             state_sequence: config.first_state_sequence,
             events: HashMap::new(),
-            highest_complete: 0,
+            highest_complete: input_base.unwrap_or(0),
             recent_inputs: VecDeque::new(),
             copies: VecDeque::new(),
             inbox: Inbox::new(config.participants),
@@ -455,6 +467,27 @@ impl Transport {
 
     pub fn session(&self) -> Option<&Session> {
         self.session.as_ref()
+    }
+
+    /// A confirmed live marker in a single-group session, as a quaternion and geographic fix.
+    pub fn marker_location(&self, id: ItemId) -> Option<([f64; 4], Fix)> {
+        let s = self.session()?;
+        if !s.capabilities().show_markers {
+            return None;
+        }
+        let m = self.codec.decode(s.retained_wire(id)?).ok()?;
+        Some((
+            [m.pose[3], m.pose[4], m.pose[5], m.pose[6]],
+            Fix {
+                position: Position {
+                    lat: m.lat,
+                    lon: m.lon,
+                    hae: m.hae,
+                },
+                ce: m.ce,
+                le: m.le,
+            },
+        ))
     }
 
     /// The session, for the calls a person makes (HICD sections 4 and 5).
@@ -820,10 +853,10 @@ impl Transport {
         m.sequence = self.state_sequence;
         m.authority_epoch = 1;
         m.revision = (self.state_sequence % 1_000_000_000) as i32;
-        m.sample_us = m.time_us;
+        m.sample_us = self.utc(self.avatar_sample_ns.unwrap_or(t_ns).min(t_ns));
         m.pose = avatar.pose.0;
         m.velocity = avatar.velocity;
-        m.stale_us = m.time_us + 2_000_000;
+        m.stale_us = m.sample_us + 2_000_000;
         let fix = avatar.fix;
         (m.lat, m.lon, m.hae) = (fix.position.lat, fix.position.lon, fix.position.hae);
         (m.ce, m.le) = (fix.ce, fix.le);
@@ -1003,6 +1036,18 @@ impl Transport {
         }
         match message.kind {
             MessageKind::Event => {
+                if self.input_base.is_some() {
+                    let seq = message.sequence;
+                    if marker
+                        || !(1..MARKER_LOCAL_BASE).contains(&seq)
+                        || seq % INPUT_BLOCK == 0
+                        || !self
+                            .inbox
+                            .advance_block(owner as usize, seq / INPUT_BLOCK * INPUT_BLOCK)
+                    {
+                        return;
+                    }
+                }
                 let (sequence, onset) = (message.sequence, message.onset_us);
                 let (heard, repaired) = self.inbox.event(owner as usize, sequence, onset);
                 if let (true, Some(session)) = (marker, self.session.as_mut()) {
@@ -1045,26 +1090,29 @@ impl Transport {
                 if let Some(session) = self.session.as_mut() {
                     session.heard_member(message.sender, t_ns);
                 }
-                self.inbox.state(AvatarSample {
-                    member: MemberIndex(message.sender as u32),
-                    uid: self
-                        .session
-                        .as_ref()
-                        .and_then(|s| s.member_uid(message.sender)),
-                    seating: self.seat_base,
-                    sequence: message.sequence,
-                    sample: UtcMicros(message.sample_us),
-                    received_ns: t_ns,
-                    pose: Pose(message.pose),
-                    velocity: message.velocity,
-                    position: Position {
-                        lat: message.lat,
-                        lon: message.lon,
-                        hae: message.hae,
+                self.inbox.state(
+                    self.input_base.is_some(),
+                    AvatarSample {
+                        member: MemberIndex(message.sender as u32),
+                        uid: self
+                            .session
+                            .as_ref()
+                            .and_then(|s| s.member_uid(message.sender)),
+                        seating: self.seat_base,
+                        sequence: message.sequence,
+                        sample: UtcMicros(message.sample_us),
+                        received_ns: t_ns,
+                        pose: Pose(message.pose),
+                        velocity: message.velocity,
+                        position: Position {
+                            lat: message.lat,
+                            lon: message.lon,
+                            hae: message.hae,
+                        },
+                        ce: message.ce,
+                        le: message.le,
                     },
-                    ce: message.ce,
-                    le: message.le,
-                });
+                );
             }
             MessageKind::Control => {
                 if let Some(session) = self.session.as_mut() {
@@ -1075,6 +1123,17 @@ impl Transport {
                 // anything at or below it that has not arrived is lost, so ask for it, unless
                 // a request to that owner already waits.
                 let highest = message.highest_sequence;
+                if highest < 0 {
+                    return;
+                }
+                if self.input_base.is_some()
+                    && (highest >= MARKER_LOCAL_BASE
+                        || !self
+                            .inbox
+                            .advance_block(owner as usize, highest / INPUT_BLOCK * INPUT_BLOCK))
+                {
+                    return;
+                }
                 // From GAP_SEARCH below the newest to the newest, both included, and never
                 // below the window's floor: what is older than that is not asked for.
                 let missing: Vec<i64> = ((highest - GAP_SEARCH).max(1)..=highest)
@@ -1127,6 +1186,12 @@ impl Transport {
         if self.seat_base != session.seat_base() {
             self.seat_base = session.seat_base();
             std::mem::swap(&mut self.codec, &mut self.other_seating);
+            if let Some(boot) = session.input_boot() {
+                let base = boot as i64 * INPUT_BLOCK;
+                self.input_base = Some(base);
+                self.event_sequence = base;
+                self.highest_complete = base;
+            }
             self.inbox.reseat();
             self.repair_requests.clear();
         }
@@ -1215,6 +1280,20 @@ impl Transport {
     /// The caller's newest avatar; the transport samples it at the state rates.
     pub fn set_avatar(&mut self, avatar: Avatar) {
         self.avatar = Some(avatar);
+        self.avatar_sample_ns = None;
+    }
+
+    /// Explicit capture time in the same local monotonic domain as begin/finish.
+    /// Hosts should clear the sample when tracking stops or freshness expires.
+    pub fn set_avatar_sample(&mut self, avatar: Avatar, captured_ns: u64) {
+        self.avatar = Some(avatar);
+        self.avatar_sample_ns = Some(captured_ns);
+    }
+
+    /// Suspend pose publication without leaving or interrupting control traffic.
+    pub fn clear_avatar(&mut self) {
+        self.avatar = None;
+        self.avatar_sample_ns = None;
     }
 
     /// Creates, keeps and queues one event of this device's own.
@@ -1260,6 +1339,14 @@ impl Transport {
         fix: Fix,
     ) -> Result<i64, Refusal> {
         self.clock_ns = self.clock_ns.max(t_ns);
+        if self.input_base.is_some_and(|base| {
+            base >= MARKER_LOCAL_BASE || self.event_sequence >= base + INPUT_BLOCK - 1
+        }) {
+            self.advise("input_range", Some(Refusal::NotReady), || {
+                "durable input sequence range exhausted".into()
+            });
+            return Err(Refusal::NotReady);
+        }
         // The session decides, before anything is numbered, queued or charged.
         let refused = self.session.as_ref().and_then(Session::why_no_input);
         if let Some((refusal, why)) = refused {
@@ -1471,7 +1558,10 @@ impl Transport {
         }
         // Avatar state; a refused state is dropped, since the next one replaces it. With
         // cells the fast stream stays inside the cell, and a slower one reaches everyone.
-        if let Some(avatar) = self.avatar {
+        if let Some(avatar) = self.avatar.filter(|_| {
+            self.avatar_sample_ns
+                .is_none_or(|t| t <= t_ns && t_ns - t < 2_000_000_000)
+        }) {
             if now >= self.next_state_ns {
                 self.state_sequence += 1;
                 let (state, hz) = (self.state(&avatar, t_ns), self.config.state_hz);

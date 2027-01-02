@@ -1,0 +1,15 @@
+[package]
+name = "ar_runtime"
+description = "Clock, UDP multicast and application boundary for a spatial ar_net peer"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cot_draft = { path = "../cot_draft" }
+ar_net = { path = "../ar_net" }
+socket2 = { version = "0.5", features = ["all"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"

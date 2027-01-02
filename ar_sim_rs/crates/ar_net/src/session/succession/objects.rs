@@ -64,6 +64,11 @@ impl Succession {
 }
 
 impl Session {
+    /// Persisted before a resumed shared-object session can publish.
+    pub(crate) fn input_boot(&self) -> Option<u64> {
+        self.succession.as_ref()?.objects.as_ref().map(|o| o.boot)
+    }
+
     pub(in crate::session) fn object_limit(&self) -> u8 {
         self.succession
             .as_ref()
@@ -244,7 +249,7 @@ impl Session {
         o.boot = o
             .boot
             .checked_add(1)
-            .filter(|b| *b <= u64::MAX / 64)
+            .filter(|b| *b < crate::transport::INPUT_BOOTS)
             .ok_or_else(|| std::io::Error::other("boot counter exhausted"))?;
         o.challenge = Some(o.boot * 64 + me as u64);
         o.next = now.saturating_add(me as u64 * 25 * MS);

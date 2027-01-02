@@ -35,6 +35,7 @@ fn roster() -> Vec<Uid> {
 }
 fn closed() -> Decision {
     Decision {
+        edit: None,
         seats: 31,
         term: 64,
         epoch: 1,
@@ -46,6 +47,7 @@ fn closed() -> Decision {
 fn input(peer: &mut Session, sender: u32, b: u64, action: Action) -> Vec<Action> {
     let mut out = vec![];
     let msg = Draft::Authority(Authority {
+        marker_limit: peer.object_limit(),
         cells: peer.rotation_cells(),
         session: 54321,
         sender,
@@ -448,6 +450,7 @@ fn staged_replacement_syncs_before_reply_but_cannot_vote_until_commit() {
         let mut frames = vec![];
         p.on_authority(
             Authority {
+                marker_limit: 0,
                 session: 54321,
                 sender: 0,
                 revision: 3,
@@ -569,4 +572,75 @@ fn incoming_voter_cannot_supply_third_old_vote_or_forge_install_for_another() {
     );
     assert_eq!(p.voter_mask(), Some(47));
     assert!(!p.is_leader());
+}
+
+#[test]
+fn object_intent_and_learned_record_survive_only_published_writes() {
+    use cot_draft::authority::{MarkerEdit, MarkerPoint};
+    let point = MarkerPoint {
+        frame: 1,
+        xyz_mm: [10, 20, -30],
+        style: 2,
+    };
+    let op = MarkerEdit {
+        actor: 0,
+        item: ItemId {
+            owner: 0,
+            sequence: 1,
+        },
+        point: Some(point),
+    };
+    for boundary in [
+        Boundary::Write,
+        Boundary::FileSync,
+        Boundary::Rename,
+        Boundary::DirectorySync,
+        Boundary::Reply,
+    ] {
+        let published = matches!(boundary, Boundary::DirectorySync | Boundary::Reply);
+        for local in [false, true] {
+            let dir = Temp::new();
+            let id = if local { 0 } else { 1 };
+            let open = |mode| {
+                Session::shared_objects(config(id), 0, &roster(), 0, &dir.0, mode, 1).unwrap()
+            };
+            let mut p = open(Startup::Create);
+            p.store.as_mut().unwrap().fail = Some(boundary);
+            if local {
+                assert!(p.request_marker(point).is_err());
+            } else {
+                let value = Decision {
+                    closed: false,
+                    edit: Some(op),
+                    ..closed()
+                };
+                assert!(input(&mut p, 0, 128, Action::Commit { voters: 7, value }).is_empty());
+            }
+            assert!(p.storage_error().is_some());
+            assert!(p.shared_snapshot().is_none());
+            assert_eq!(p.retained_count(), 0);
+            let mut out = vec![];
+            p.tick(100 * MS, &mut out);
+            assert!(out.is_empty());
+            drop(p);
+            let p = open(Startup::Resume);
+            assert_eq!(p.pending_marker(), (published && local).then_some(op));
+            assert_eq!(
+                p.object_records().unwrap().get(&op.item),
+                (published && !local).then_some(&op)
+            );
+            assert!(p.shared_snapshot().is_none());
+            drop(p);
+            assert!(Session::rotating_succession(
+                config(id),
+                0,
+                &roster(),
+                0,
+                &dir.0,
+                Startup::Resume,
+                1
+            )
+            .is_err());
+        }
+    }
 }

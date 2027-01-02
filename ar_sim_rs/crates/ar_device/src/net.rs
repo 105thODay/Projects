@@ -14,6 +14,7 @@
 //!   session   `role=leader|member uid=<8 hex> session=<8 hex>`: L5 per `ar_net::session`. Members
 //!             join (at `join_at_s`), are admitted, catch up and then send.
 //!             Persistent runs use voter_dir=, voter_start=create|resume and input_hz=0.
+//!             shared_objects=1 adds durable marker_at_s / delete_at_s one-shot requests.
 //!             replace_voters=1 enables guarded seat changes in new persistent sessions.
 //!             Optional succession= lists at least five comma-separated UIDs in roster order.
 //!             Members can rejoin (`leave_at_s`, `rejoin_at_s`); the leader closes at `close_at_s`.
@@ -59,6 +60,9 @@ const SESSION_INDEX_SPACE: usize = 64;
 
 struct SessionArgs {
     replace: bool,
+    marker_at: Option<u64>,
+    delete_at: Option<u64>,
+    objects: bool,
     succession: Option<Vec<Uid>>,
     storage: Option<(std::path::PathBuf, Startup)>,
     leader: bool,
@@ -188,7 +192,20 @@ impl Config {
                 1 if storage.is_some() => true,
                 _ => return Err("replace_voters=1 needs durable voting".into()),
             };
+            let objects = match args.number::<u8>("shared_objects", 0)? {
+                0 => false,
+                1 if replace => true,
+                _ => return Err("shared_objects=1 needs replace_voters=1".into()),
+            };
+            let marker_at = optional_ns(args.number("marker_at_s", -1.0)?);
+            let delete_at = optional_ns(args.number("delete_at_s", -1.0)?);
+            if !objects && (marker_at.is_some() || delete_at.is_some()) {
+                return Err("one-shot markers need shared_objects=1".into());
+            }
             Mode::Session(SessionArgs {
+                objects,
+                marker_at,
+                delete_at,
                 replace,
                 storage,
                 succession,
@@ -952,7 +969,17 @@ pub fn run(args: &Args) -> Result<(), String> {
             Some(if let Some((dir, startup)) = &s.storage {
                 let now = if resuming { 1_000_000_000 } else { 0 };
                 let initial = s.succession.as_deref().unwrap();
-                if s.replace {
+                if s.objects {
+                    Session::shared_objects(
+                        cfg,
+                        utc_base_us,
+                        initial,
+                        now,
+                        dir,
+                        *startup,
+                        config.cells as u8,
+                    )
+                } else if s.replace {
                     Session::rotating_succession(
                         cfg,
                         utc_base_us,
@@ -1092,6 +1119,10 @@ pub fn run(args: &Args) -> Result<(), String> {
     let summary_period = 1e9 / config.summary_hz;
     let session_period = 1e9 / config.session_hz;
     let mut next_event_ns = config.warmup_ns + rng.exponential_ns(config.input_hz);
+    let (mut marker_at, mut delete_at) = match &config.mode {
+        Mode::Session(s) => (s.marker_at, s.delete_at),
+        _ => (None, None),
+    };
     let mut next_marker_ns = config.warmup_ns + rng.exponential_ns(config.marker_hz);
     let mut next_delete_ns = config.warmup_ns + rng.exponential_ns(config.delete_hz);
     let mut next_state_ns = 0f64;
@@ -1210,6 +1241,32 @@ pub fn run(args: &Args) -> Result<(), String> {
                         if let Err(refusal) = s.admit_join(candidate, None, now, &mut l5_out) {
                             writeln!(sender.log, "L,{now},admit_refused,{},0,0", refusal as i32)
                                 .map_err(io)?;
+                        }
+                    }
+                }
+                if s.markers_ready() && s.pending_marker().is_none() {
+                    if marker_at.is_some_and(|at| now >= at) {
+                        marker_at = None;
+                        let actor = s.index().unwrap();
+                        let point = cot_draft::authority::MarkerPoint {
+                            frame: 1,
+                            xyz_mm: [actor * 1000, (now / 1_000_000) as i32, 1600],
+                            style: 1,
+                        };
+                        match s.request_marker(point) {
+                            Ok(id) => writeln!(
+                                sender.log,
+                                "L,{now},marker_requested,{},{},0",
+                                id.owner, id.sequence
+                            )
+                            .map_err(io)?,
+                            Err(_) => s.refused_marker(),
+                        }
+                    } else if delete_at.is_some_and(|at| now >= at) {
+                        if let Some(item) = s.live_markers().first() {
+                            s.request_tombstone(*item)
+                                .map_err(|e| format!("tombstone refused: {e}"))?;
+                            delete_at = None;
                         }
                     }
                 }

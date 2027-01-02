@@ -2,6 +2,7 @@
 //! are the initial acceptors. Losing a majority stalls edits. Never form a smaller electorate.
 //! All peers in a run must start from the same trusted configuration. A restarted
 //! acceptor must resume its own durable snapshot, never rejoin from empty memory.
+mod objects;
 mod replacement;
 pub(super) mod storage;
 use super::*;
@@ -37,6 +38,7 @@ struct Round {
 }
 
 pub(super) struct Succession {
+    objects: Option<objects::Objects>,
     rotation: Option<replacement::Rotation>,
     committed: Decision,
     history: Vec<(u64, u64, Decision)>,
@@ -76,8 +78,10 @@ impl Succession {
 
     fn new(roster: Vec<u32>, now: u64) -> Self {
         Self {
+            objects: None,
             rotation: None,
             committed: Decision {
+                edit: None,
                 seats: VOTERS,
                 term: 64,
                 epoch: 1,
@@ -136,6 +140,14 @@ impl Succession {
             return false;
         }
         let same = value.roster == old.roster && value.departed == old.departed;
+        if let Some(edit) = value.edit {
+            return same
+                && !value.closed
+                && value.seats == old.seats
+                && value.epoch == old.epoch
+                && value.term == old.term
+                && self.valid_edit(edit);
+        }
         if value.seats != old.seats {
             return same
                 && !value.closed
@@ -231,6 +243,7 @@ impl Session {
 
     fn emit(&self, revision: u64, ballot: u64, action: Action, now: u64, out: &mut Vec<Outgoing>) {
         let frame = Draft::Authority(Authority {
+            marker_limit: self.object_limit(),
             cells: self.rotation_cells(),
             session: self.config.session,
             sender: parse_uid(&self.config.uid).unwrap(),
@@ -467,6 +480,7 @@ impl Session {
                 s.sync_after_restart = false;
                 s.round = None;
                 self.config.leader = true;
+                self.objects_ready();
                 self.note("writer_revalidated", self.revision as i64, 0, 0);
                 return;
             }
@@ -506,7 +520,11 @@ impl Session {
         if !s.valid_commit(ballot, voters, &value, self.config.capacity) {
             return false;
         }
-        let old = std::mem::replace(&mut s.committed, value.clone());
+        // A marker edit belongs only to this slot. Future changes clone the
+        // session header without copying the previous operation.
+        let mut header = value.clone();
+        header.edit = None;
+        let old = std::mem::replace(&mut s.committed, header);
         let changed = value.term != old.term;
         let writer = owner(value.term);
         let leader = Uid(value.roster[writer]);
@@ -531,6 +549,9 @@ impl Session {
             // Before issuing any more edits, revalidate against the new voters.
             s.recover_writer = leader.0 == me;
             s.sync_after_restart = true;
+            if let Some(o) = &mut s.objects {
+                o.announced = false;
+            }
         }
         if changed || value.closed {
             s.recover_writer = changed && learned && !value.closed;
@@ -563,9 +584,15 @@ impl Session {
             .filter(|i| value.departed & (1 << i) != 0)
             .collect();
         self.epoch = value.epoch;
+        if let Some(op) = value.edit {
+            self.learn_edit(op);
+        }
+        if value.closed || value.epoch != old.epoch {
+            self.reconcile_intent();
+        }
         if swapped {
             let incoming = (value.seats & !old.seats).trailing_zeros() as usize;
-            if let Some(rot) = &mut s.rotation {
+            if let Some(rot) = &mut self.succession.as_mut().unwrap().rotation {
                 rot.activated(incoming, self.my_index == Some(incoming as i32), now);
             }
             self.note(
@@ -592,6 +619,9 @@ impl Session {
             );
             self.indications
                 .push(Indication::LeadershipChanged { leader });
+        }
+        if changed && self.is_leader() {
+            self.objects_ready();
         }
         if value.closed {
             self.note("closed", self.revision as i64, 0, 0);
@@ -636,13 +666,15 @@ impl Session {
             return;
         }
         let me = self.index().unwrap() as usize;
-        // Durable sessions carry authority and live state only.
+        // Durable participants can vote while the marker layer is catching up.
         let eligible = self.store.is_some() || self.markers_ready();
         let s = self.succession.as_mut().unwrap();
         if !s.member(me) {
             return;
         }
         self.presence_tick(me, now, out);
+        self.check_snapshot(now, out);
+        self.retry_edit(now, out);
         let s = self.succession.as_mut().unwrap();
         if s.sync_after_restart && now >= s.next_sync {
             s.next_sync = now.saturating_add(HEARTBEAT);
@@ -657,7 +689,17 @@ impl Session {
             s.serial += 1;
             s.next_beat = now.saturating_add(HEARTBEAT);
             let (term, serial) = (s.committed.term, s.serial);
-            self.emit(self.revision, term, Action::Heartbeat(serial), now, out);
+            // Piggyback up to 32 boot confirmations on the scheduled
+            // heartbeat. Never spend a full control frame per responder.
+            let beat = if let Some(o) = s.objects.as_mut().filter(|o| !o.replies.is_empty()) {
+                let tokens = (0..32)
+                    .map_while(|_| o.replies.pop_first().map(|(_, token)| token))
+                    .collect();
+                Action::Current(serial, tokens)
+            } else {
+                Action::Heartbeat(serial)
+            };
+            self.emit(self.revision, term, beat, now, out);
         }
         let s = self.succession.as_mut().unwrap();
         if let Some(r) = &s.round {
@@ -699,6 +741,9 @@ impl Session {
                 self.flush_drops(now, out);
                 if !self.authority_pending() && self.is_leader() {
                     self.replace_missing(me, now, out);
+                    if !self.authority_pending() && self.is_leader() {
+                        self.propose_queued_edit(now, out);
+                    }
                 }
             }
             return;
@@ -718,7 +763,7 @@ impl Session {
     }
 
     pub(super) fn on_authority(&mut self, m: Authority, now: u64, out: &mut Vec<Outgoing>) {
-        if m.cells != self.rotation_cells() {
+        if m.cells != self.rotation_cells() || m.marker_limit != self.object_limit() {
             return;
         }
         let Some(s) = self.succession.as_mut() else {
@@ -732,7 +777,12 @@ impl Session {
         // Reply to its older heartbeat or poll even after closure, when no new heartbeat
         // would otherwise advertise the missing revision.
         let seen = match m.action {
-            Action::Sync | Action::Present | Action::Heartbeat(_) => Some(m.revision),
+            Action::Check(_)
+            | Action::Sync
+            | Action::Present
+            | Action::Heartbeat(_)
+            | Action::Current(..)
+            | Action::Request(_) => Some(m.revision),
             Action::Probe | Action::Prepare => m.revision.checked_sub(1),
             _ => None,
         };
@@ -763,8 +813,22 @@ impl Session {
         if m.action == Action::Sync {
             return;
         }
+        if s.objects.is_some()
+            && m.revision > self.revision
+            && matches!(
+                m.action,
+                Action::Heartbeat(_) | Action::Current(..) | Action::Present
+            )
+            && from.is_some()
+        {
+            s.sync_after_restart = true;
+            if let Some(o) = &mut s.objects {
+                o.announced = false;
+            }
+        }
         if m.revision > self.revision + 1
-            || (matches!(m.action, Action::Heartbeat(_)) && m.revision > self.revision)
+            || (matches!(m.action, Action::Heartbeat(_) | Action::Current(..))
+                && m.revision > self.revision)
         {
             if now >= s.next_sync {
                 s.next_sync = now.saturating_add(RANK_DELAY);
@@ -773,6 +837,30 @@ impl Session {
             return;
         }
         let Some(sender) = from else { return };
+        if let Action::Check(token) = m.action {
+            if self.config.leader
+                && s.member(sender)
+                && owner(token) == sender
+                && m.revision == self.revision
+                && m.ballot == s.committed.term
+            {
+                if let Some(o) = &mut s.objects {
+                    o.replies.insert(sender, token);
+                }
+            }
+            return;
+        }
+        if let Action::Request(edit) = m.action {
+            if self.config.leader
+                && m.revision == self.revision
+                && m.ballot == s.committed.term
+                && sender == usize::from(edit.actor)
+                && s.valid_edit(edit)
+            {
+                s.objects.as_mut().unwrap().queue(edit);
+            }
+            return;
+        }
         if m.action == Action::Present {
             if m.revision == self.revision && m.ballot == s.committed.term && s.member(sender) {
                 if let Some(rot) = s.rotation.as_mut() {
@@ -781,17 +869,25 @@ impl Session {
             }
             return;
         }
-        if let Action::Heartbeat(serial) = m.action {
+        if let Action::Heartbeat(serial) | Action::Current(serial, _) = m.action {
             if m.revision == self.revision
                 && m.ballot == s.committed.term
                 && sender == owner(m.ballot)
                 && serial > s.serial
             {
+                if let (Some(o), Action::Current(_, tokens)) = (&mut s.objects, &m.action) {
+                    if o.challenge.is_some_and(|token| tokens.contains(&token)) {
+                        o.challenge = None;
+                    }
+                }
                 s.serial = serial;
                 s.last_beat = now;
                 s.sync_after_restart = false;
                 if s.round.as_ref().is_some_and(|r| r.stage == Stage::Poll) {
                     s.round = None;
+                }
+                if s.objects.as_ref().is_none_or(|o| o.challenge.is_none()) {
+                    self.objects_ready();
                 }
             }
             return;

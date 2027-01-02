@@ -565,6 +565,10 @@ impl Session {
             .map_or(self.markers.len() + self.tombstones.len(), BTreeMap::len)
     }
 
+    pub(crate) fn retained_wire(&self, id: ItemId) -> Option<&[u8]> {
+        self.markers.get(&id).map(|bytes| bytes.as_slice())
+    }
+
     /// The markers a member may still delete.
     pub fn live_markers(&self) -> Vec<ItemId> {
         if let Some(items) = self.object_records() {

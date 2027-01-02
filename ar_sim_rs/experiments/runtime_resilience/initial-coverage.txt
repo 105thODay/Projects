@@ -1,0 +1,4 @@
+players=8 lobby=true batch=1 pose_pairs=56 urgent_pairs=56 expected=56 duplicates=0 errors=0 peak_bits=147560 skipped_ticks=49
+players=8 lobby=false batch=1 pose_pairs=56 urgent_pairs=56 expected=56 duplicates=0 errors=0 peak_bits=38896 skipped_ticks=0
+players=64 lobby=false batch=1 pose_pairs=4032 urgent_pairs=4032 expected=4032 duplicates=0 errors=0 peak_bits=63728 skipped_ticks=70
+players=64 lobby=false batch=16 pose_pairs=4032 urgent_pairs=4032 expected=4032 duplicates=0 errors=0 peak_bits=54960 skipped_ticks=13

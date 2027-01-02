@@ -396,3 +396,61 @@ fn every_queue_stops_at_its_limit_and_says_what_it_discarded() {
         "{said:?}"
     );
 }
+
+#[test]
+fn capture_time_survives_publication_and_stale_samples_stop() {
+    let (mut a, mut b) = (transport(0), transport(1));
+    let sample = Avatar {
+        pose: pose(),
+        velocity: [0.; 3],
+        fix: fix(),
+    };
+    for (_, _, _, _, wire) in opportunity(&mut a, 5, |a, _| a.set_avatar_sample(sample, 10_000_000))
+    {
+        b.heard(&wire, 6 * TICK_NS);
+    }
+    assert!(drain(&mut b, 6 * TICK_NS)
+        .iter()
+        .any(|d| matches!(d, Delivery::Avatar(x) if x.sample.0 == 1_800_000_000_010_000)));
+    for tick in [20, 190] {
+        let sent = opportunity(&mut a, tick, |a, _| {
+            if tick == 20 {
+                a.clear_avatar()
+            } else {
+                a.set_avatar_sample(sample, 10_000_000)
+            }
+        });
+        assert!(!sent.iter().any(|x| x.1 == MessageKind::State as i32));
+    }
+}
+
+#[test]
+fn a_delayed_copy_cannot_reopen_a_retired_volatile_window() {
+    fn input(peer: &mut Transport, tick: u64) -> Vec<u8> {
+        let sent = opportunity(peer, tick, |a, t| {
+            a.send_input(t, t, pose(), fix()).unwrap();
+        });
+        sent.into_iter()
+            .find(|(_, kind, _, copy, _)| *kind == MessageKind::Event as i32 && *copy == 0)
+            .unwrap()
+            .4
+    }
+    let (mut a, mut b, mut c) = (transport(0), transport(1), transport(0));
+    let (old1, old2, new1, new2) = (
+        input(&mut a, 1),
+        input(&mut a, 10),
+        input(&mut c, 120),
+        input(&mut c, 130),
+    );
+    for (wire, tick, count) in [
+        (&old1, 2, 1),
+        (&old2, 11, 1),
+        (&new1, 121, 1),
+        (&old2, 122, 0),
+        (&new2, 131, 1),
+        (&new1, 132, 0),
+    ] {
+        b.heard(wire, tick * TICK_NS);
+        assert_eq!(drain(&mut b, tick * TICK_NS).len(), count, "tick {tick}");
+    }
+}

@@ -1,9 +1,8 @@
 //! The networking library for the Networked AR Renderer.
 //!
-//! An application (a game, an ATAK plugin) links this crate and nothing below it. The crate
+//! An application can drive this crate directly or use ar_runtime. The crate
 //! holds no socket and reads no clock: the caller feeds it what was heard and the time, and
-//! sends what it hands back. `ar_device` is one such caller; a runtime that owns the socket
-//! and the send thread for any application is still to come.
+//! sends what it hands back. Both ar_device and ar_runtime are such callers.
 //!
 //!   api        the HICD's calls, indications and refusal codes, as Rust types. An interface
 //!              for review: `Session` and `Transport` answer most of it by inherent methods,

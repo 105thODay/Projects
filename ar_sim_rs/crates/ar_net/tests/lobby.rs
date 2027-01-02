@@ -1197,3 +1197,32 @@ fn a_refused_or_unseen_request_says_so_and_the_store_reports_its_cost() {
         "the last committed writer is still remembered"
     );
 }
+
+#[test]
+fn join_requests_on_hand_stop_at_the_seats_a_session_can_issue() {
+    // Seventy devices ask a party leader that answers nobody.
+    let mut net = Net::lobby(1);
+    for _ in 0..70 {
+        net.add();
+    }
+    let everyone = net.all();
+    net.run(&everyone, 2500);
+    let asked = net.seen[0]
+        .iter()
+        .filter(|i| matches!(i, Indication::JoinRequest { .. }))
+        .count();
+    assert!(asked >= 70);
+    assert!(net.peers[0].counters.joins_dropped >= 6);
+    // The leader can still admit one of those it kept.
+    let kept = net.seen[0].iter().find_map(|i| match i {
+        Indication::JoinRequest { candidate } => Some(*candidate),
+        _ => None,
+    });
+    let mut out = Vec::new();
+    let admitted = (0..70).any(|id| {
+        net.peers[0]
+            .admit_join(Uid(uid(id + 1)), None, net.now, &mut out)
+            .is_ok()
+    });
+    assert!(admitted && kept.is_some());
+}

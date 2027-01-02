@@ -1,13 +1,21 @@
 //! Two transports with preset indices exchange frames in memory: no socket, no clock.
-use ar_net::api::{Pose, Position, Refusal};
+use ar_net::api::{
+    Delivery, MemberIndex, Pose, Position, Refusal, DELIVERIES_HELD, DIAGNOSTICS_HELD, EVENTS_KEPT,
+    POSE_HISTORY, RECEIVE_WINDOW, TRACE_HELD, URGENT_HELD,
+};
 use ar_net::ledger::Class;
 use ar_net::transport::{Avatar, Fix, Trace, Transport, TransportConfig};
+use cot_codec::MessageKind;
 
 /// One send opportunity at 90 Hz.
 const TICK_NS: u64 = 1_000_000_000 / 90;
 
 fn transport(index: i32) -> Transport {
-    let config = TransportConfig {
+    Transport::new(config(index), None)
+}
+
+fn config(index: i32) -> TransportConfig {
+    TransportConfig {
         participants: 2,
         session_seed: 7,
         fixed_index: Some(index),
@@ -26,8 +34,7 @@ fn transport(index: i32) -> Transport {
         max_events_per_s: 7,
         first_state_sequence: 0,
         authority_headroom: None,
-    };
-    Transport::new(config, None)
+    }
 }
 
 fn fix() -> Fix {
@@ -123,4 +130,269 @@ fn the_urgent_reserve_holds_seven_inputs_a_second() {
     opportunity(&mut a, 91, |a, now| {
         assert_eq!(a.send_input(now, now, pose(), fix()), Ok(8));
     });
+}
+
+/// The frames of `kind` among what was sent.
+fn of(sent: &Sent, kind: MessageKind) -> Vec<Vec<u8>> {
+    let kind = kind as i32;
+    sent.iter()
+        .filter(|frame| frame.1 == kind)
+        .map(|frame| frame.4.clone())
+        .collect()
+}
+
+fn drain(device: &mut Transport, now: u64) -> Vec<Delivery> {
+    let mut out = Vec::new();
+    device.take_deliveries(now, &mut out);
+    out
+}
+
+#[test]
+fn a_renderer_gets_the_newest_pose_and_each_input_once() {
+    // A minimal consumer: public calls only, a caller-owned buffer.
+    let (mut a, mut b) = (transport(0), transport(1));
+    // Two avatar states from A, delivered newest first: the older one is rejected.
+    let mut states = Vec::new();
+    for tick in 0..12 {
+        states.extend(of(
+            &opportunity(&mut a, tick, |_, _| {}),
+            MessageKind::State,
+        ));
+    }
+    assert!(states.len() >= 2);
+    b.heard(&states[1], 100);
+    b.heard(&states[0], 200);
+    b.heard(&states[1], 300);
+    let got = drain(&mut b, 400);
+    let [Delivery::Avatar(sample)] = got[..] else {
+        panic!("one avatar delivery, got {got:?}");
+    };
+    assert_eq!(
+        (sample.member, sample.sequence, sample.received_ns),
+        (MemberIndex(0), 2, 100)
+    );
+    assert_eq!(
+        (sample.position.lat, sample.ce, sample.le),
+        (35.0, 1.5, 2.0)
+    );
+    assert_eq!(sample.uid, None, "no session names the seat");
+    assert!(
+        drain(&mut b, 500).is_empty(),
+        "nothing new, nothing delivered"
+    );
+    assert_eq!(b.pose_history(MemberIndex(0)).count(), 1);
+
+    // One input: B hears all three copies, then a fourth copy late. One delivery.
+    let mut copies = Vec::new();
+    for tick in 12..20 {
+        let sent = opportunity(&mut a, tick, |a, now| {
+            if tick == 12 {
+                assert_eq!(a.send_input(now, now, pose(), fix()), Ok(1));
+            }
+        });
+        copies.extend(of(&sent, MessageKind::Event));
+    }
+    assert_eq!(copies.len(), 3);
+    for (n, copy) in copies.iter().enumerate() {
+        b.heard(copy, 1_000 + n as u64);
+    }
+    b.heard(&copies[0], 2_000);
+    let got = drain(&mut b, 5_000);
+    let inputs: Vec<_> = got
+        .iter()
+        .filter_map(|d| match d {
+            Delivery::Input(input) => Some(*input),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inputs.len(), 1, "{got:?}");
+    let input = inputs[0];
+    assert_eq!((input.id.owner, input.id.sequence), (MemberIndex(0), 1));
+    assert_eq!((input.received_ns, input.repaired), (1_000, false));
+    assert_eq!(
+        input.onset.0,
+        1_800_000_000_000_000 + (12 * TICK_NS / 1000) as i64
+    );
+    // The wait from heard to drained is on record.
+    let usage = b.usage(5_000);
+    assert_eq!((usage.inputs_delivered, usage.dequeue_worst_ns), (1, 4_000));
+
+    // A lost input arrives by repair: delivered once, flagged late.
+    let (mut a, mut b) = (transport(0), transport(1));
+    let mut late = Vec::new();
+    for tick in 0..180 {
+        let sent_a = opportunity(&mut a, tick, |a, now| {
+            if tick == 10 {
+                a.send_input(now, now, pose(), fix()).unwrap();
+            }
+        });
+        let sent_b = opportunity(&mut b, tick, |_, _| {});
+        for (class, _, _, _, wire) in sent_a {
+            if class != Class::Urgent {
+                b.heard(&wire, tick * TICK_NS);
+            }
+        }
+        for (_, _, _, _, wire) in sent_b {
+            a.heard(&wire, tick * TICK_NS);
+        }
+        late.extend(
+            drain(&mut b, tick * TICK_NS)
+                .into_iter()
+                .filter_map(|d| match d {
+                    Delivery::Input(input) => Some(input),
+                    _ => None,
+                }),
+        );
+    }
+    assert_eq!(late.len(), 1);
+    assert!(late[0].repaired);
+
+    // A restarts and counts from 1 again, later in time: its first input is not mistaken
+    // for a copy of the old one.
+    let mut again = transport(0);
+    let mut heard = 0;
+    for tick in 200..210 {
+        let sent = opportunity(&mut again, tick, |a, now| {
+            if tick == 200 {
+                assert_eq!(a.send_input(now, now, pose(), fix()), Ok(1));
+            }
+        });
+        for wire in of(&sent, MessageKind::Event) {
+            b.heard(&wire, tick * TICK_NS);
+        }
+        heard += drain(&mut b, tick * TICK_NS)
+            .iter()
+            .filter(|d| matches!(d, Delivery::Input(_)))
+            .count();
+    }
+    assert_eq!(heard, 1);
+}
+
+#[test]
+fn every_queue_stops_at_its_limit_and_says_what_it_discarded() {
+    // A sends 1,100 inputs over three minutes; B hears every copy and never drains.
+    let (mut a, mut b) = (transport(0), transport(1));
+    let (mut tick, mut created) = (0, 0);
+    let mut pose_frames = 0;
+    while created < EVENTS_KEPT + 76 {
+        let sent = opportunity(&mut a, tick, |a, now| {
+            if tick % 13 == 0 && a.send_input(now, now, pose(), fix()).is_ok() {
+                created += 1;
+            }
+        });
+        pose_frames += of(&sent, MessageKind::State).len();
+        for (_, _, _, _, wire) in sent {
+            b.heard(&wire, tick * TICK_NS);
+        }
+        tick += 1;
+    }
+    let now = tick * TICK_NS;
+    // A keeps only its newest events for resending.
+    let usage = a.usage(now);
+    assert_eq!((usage.events_kept, usage.events_evicted), (EVENTS_KEPT, 76));
+    assert!(usage.urgent_peak <= 6 && usage.trace_dropped == 0);
+    // B: inputs past the limit pushed the oldest out, and are counted.
+    let usage = b.usage(now);
+    assert_eq!(usage.deliveries_dropped as usize, created - DELIVERIES_HELD);
+    assert_eq!(
+        usage.deliveries,
+        DELIVERIES_HELD + 1,
+        "the inputs held and one fresh pose"
+    );
+    assert_eq!(usage.receive_window_peak, RECEIVE_WINDOW);
+    assert_eq!(
+        usage.events_expired, 0,
+        "every sequence arrived before it aged out"
+    );
+    // Its undrained trace stopped at the limit; its pose history at its own.
+    assert!(pose_frames > POSE_HISTORY);
+    assert_eq!(b.pose_history(MemberIndex(0)).count(), POSE_HISTORY);
+    assert_eq!(usage.trace, TRACE_HELD);
+    assert!(usage.trace_dropped > 0 && usage.trace_peak > TRACE_HELD);
+    // Draining hands over the newest inputs in order, then the newest pose, and empties it.
+    let got = drain(&mut b, now);
+    assert_eq!(got.len(), DELIVERIES_HELD + 1);
+    let first = created - DELIVERIES_HELD + 1;
+    for (n, delivery) in got[..DELIVERIES_HELD].iter().enumerate() {
+        let Delivery::Input(input) = delivery else {
+            panic!("inputs first");
+        };
+        assert_eq!(input.id.sequence as usize, first + n);
+    }
+    assert!(matches!(got[DELIVERIES_HELD], Delivery::Avatar(_)));
+    assert_eq!(b.usage(now).deliveries, 0);
+    // Memory is level: another minute of the same traffic raises no count of things held.
+    let before = (a.usage(now).events_kept, b.usage(now).receive_window_peak);
+    for _ in 0..90 * 60 {
+        let sent = opportunity(&mut a, tick, |a, now| {
+            if tick % 13 == 0 {
+                let _ = a.send_input(now, now, pose(), fix());
+            }
+        });
+        for (_, _, _, _, wire) in sent {
+            b.heard(&wire, tick * TICK_NS);
+        }
+        b.take_trace();
+        drain(&mut b, tick * TICK_NS);
+        tick += 1;
+    }
+    let now = tick * TICK_NS;
+    assert_eq!(
+        (a.usage(now).events_kept, b.usage(now).receive_window_peak),
+        before
+    );
+    assert_eq!(b.usage(now).trace, 0);
+
+    // Diagnostics nobody reads stop at their limit too: ten minutes of refused inputs.
+    let mut quiet = Transport::new(
+        TransportConfig {
+            max_events_per_s: 0,
+            ..config(0)
+        },
+        None,
+    );
+    for second in 0..300 {
+        let tick = second * 182;
+        opportunity(&mut quiet, tick, |q, now| {
+            assert_eq!(
+                q.send_input(now, now, pose(), fix()),
+                Err(Refusal::LedgerFull)
+            );
+        });
+    }
+    let usage = quiet.usage(300 * 182 * TICK_NS);
+    assert_eq!(usage.diagnostics, DIAGNOSTICS_HELD);
+    assert!(usage.diagnostics_dropped > 0);
+
+    // Backpressure: a ledger that admits no urgent frame lets copies wait only so far.
+    let mut starved = Transport::new(
+        TransportConfig {
+            limit_bits: 4_000,
+            urgent_reserve_bits: 0,
+            repair_share_bits: 0,
+            ..config(0)
+        },
+        None,
+    );
+    let mut refused = None;
+    for tick in 0..90 * 6 {
+        opportunity(&mut starved, tick, |s, now| {
+            if tick % 13 == 0 && refused.is_none() {
+                refused = s.send_input(now, now, pose(), fix()).err();
+            }
+        });
+    }
+    assert_eq!(refused, Some(Refusal::LedgerFull));
+    let usage = starved.usage(90 * 6 * TICK_NS);
+    assert!(usage.urgent_queued <= URGENT_HELD && usage.urgent_peak <= URGENT_HELD);
+    assert!(
+        usage.oldest_urgent_ns > 1_000_000_000,
+        "copies wait, and their age is known"
+    );
+    let said = starved.take_diagnostics();
+    assert!(
+        said.iter()
+            .any(|d| d.message.contains("urgent copies already wait")),
+        "{said:?}"
+    );
 }

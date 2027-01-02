@@ -23,14 +23,18 @@
 //! The transport reads no clock for protocol time. It does time its own encoding and
 //! decoding with a stopwatch, for the trace.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
 use cot_codec::{CotCodec, CotMessage, MessageKind, Operation, WireForm, ENTITY_STRIDE};
 use cot_draft::{Draft, ItemId};
 
-use crate::api::{Diagnostic, Indication, Pose, Position, Refusal};
+use crate::api::{
+    AvatarSample, Delivery, Diagnostic, Indication, InputDelivery, InputId, MemberIndex, Pose,
+    Position, Refusal, Usage, UtcMicros, DIAGNOSTICS_HELD, EVENTS_KEPT, TRACE_HELD, URGENT_HELD,
+};
+use crate::delivery::{Heard, Inbox};
 use crate::ledger::{Class, Ledger};
 use crate::session::{kind, Outgoing, Session, MARKER_LOCAL_BASE};
 
@@ -258,6 +262,8 @@ pub struct Stats {
 
 /// One copy of an urgent frame waiting for its send opportunity.
 struct Copy {
+    /// When it was queued, on the caller's clock.
+    queued_ns: u64,
     due_tick: u64,
     wire: Arc<Vec<u8>>,
     kind: i32,
@@ -343,8 +349,14 @@ pub struct Transport {
     copies: VecDeque<Copy>,
 
     // What it owes others, and asks of them.
-    /// Event sequences heard, by owner: a summary shows which are missing.
-    received: Vec<HashSet<i64>>,
+    /// What was heard: event sequences by owner (a summary shows which are missing),
+    /// avatar tracks, and what waits for the renderer.
+    inbox: Inbox,
+    /// The members present at the last `begin`, to end the track of one the roster drops.
+    present: u64,
+    /// Keep every trace record (the default), or only the `Sent` instructions.
+    trace_detail: bool,
+    usage: Usage,
     /// The session's `seat_base` at the last `begin`.
     seat_base: u32,
     repair_requests: VecDeque<CotMessage>,
@@ -407,7 +419,10 @@ impl Transport {
             highest_complete: 0,
             recent_inputs: VecDeque::new(),
             copies: VecDeque::new(),
-            received: vec![HashSet::new(); config.participants],
+            inbox: Inbox::new(config.participants),
+            present: 0,
+            trace_detail: true,
+            usage: Usage::default(),
             seat_base: 0,
             repair_requests: VecDeque::new(),
             resends: VecDeque::new(),
@@ -544,6 +559,67 @@ impl Transport {
         std::mem::take(&mut self.trace)
     }
 
+    /// Keep every trace record (the default, for a test device's logs), or only the `Sent`
+    /// records a production host needs to put frames on the air.
+    pub fn set_trace_detail(&mut self, detail: bool) {
+        self.trace_detail = detail;
+    }
+
+    /// What arrived for the renderer since the last call (HICD 5.8), appended to `out`:
+    /// each input once, each ended track, then the newest pose of every member whose
+    /// track changed. `t_ns` is the caller's clock now; the wait of each input since it
+    /// was heard is added to `usage`.
+    pub fn take_deliveries(&mut self, t_ns: u64, out: &mut Vec<Delivery>) {
+        self.inbox.drain(t_ns, out);
+    }
+
+    /// The avatar samples still held for `member`, oldest first, at most `POSE_HISTORY`:
+    /// enough to interpolate between the last few.
+    pub fn pose_history(&self, member: MemberIndex) -> impl Iterator<Item = &AvatarSample> {
+        self.inbox.history(member.0 as usize)
+    }
+
+    /// What this transport holds now and what it has discarded (HICD 5.9).
+    pub fn usage(&self, t_ns: u64) -> Usage {
+        let oldest = self.copies.iter().map(|copy| copy.queued_ns).min();
+        Usage {
+            deliveries: self.inbox.waiting(),
+            trace: self.trace.len(),
+            diagnostics: self.diagnostics.len(),
+            events_kept: self.events.len(),
+            urgent_queued: self.copies.len(),
+            oldest_urgent_ns: oldest.map_or(0, |at| t_ns.saturating_sub(at)),
+            repairs_owed: self.repair_requests.len() + self.resends.len(),
+            trace_peak: self.usage.trace_peak,
+            trace_dropped: self.usage.trace_dropped,
+            diagnostics_dropped: self.usage.diagnostics_dropped,
+            events_evicted: self.usage.events_evicted,
+            urgent_peak: self.usage.urgent_peak,
+            ..self.inbox.usage
+        }
+    }
+
+    /// Holds the queues the caller drains to their limits. A host that stops draining
+    /// loses the oldest records, counted in `usage`, and not the transport's memory.
+    fn bound(&mut self) {
+        if !self.trace_detail {
+            self.trace
+                .retain(|record| matches!(record, Trace::Sent { .. }));
+        }
+        self.usage.trace_peak = self.usage.trace_peak.max(self.trace.len());
+        if self.trace.len() > TRACE_HELD {
+            let excess = self.trace.len() - TRACE_HELD;
+            self.trace.drain(..excess);
+            self.usage.trace_dropped += excess as u64;
+        }
+        if self.diagnostics.len() > DIAGNOSTICS_HELD {
+            let excess = self.diagnostics.len() - DIAGNOSTICS_HELD;
+            self.diagnostics.drain(..excess);
+            self.usage.diagnostics_dropped += excess as u64;
+        }
+        self.usage.urgent_peak = self.usage.urgent_peak.max(self.copies.len());
+    }
+
     /// This device's roster index now, if it has one.
     pub fn index(&self) -> Option<i32> {
         match &self.session {
@@ -642,6 +718,7 @@ impl Transport {
         let copies = self.config.copies;
         for copy in 0..copies {
             self.copies.push_back(Copy {
+                queued_ns: self.clock_ns,
                 due_tick: self.tick + u64::from(copy),
                 wire: wire.clone(),
                 kind,
@@ -741,6 +818,11 @@ impl Transport {
 
     /// One datagram heard at `t_ns`: decode it, file it, and act on it.
     pub fn heard(&mut self, wire: &[u8], t_ns: u64) {
+        self.hear(wire, t_ns);
+        self.bound();
+    }
+
+    fn hear(&mut self, wire: &[u8], t_ns: u64) {
         self.clock_ns = self.clock_ns.max(t_ns);
         let (bytes, hash) = (wire.len(), fnv1a(wire));
         let my_index = self.index().unwrap_or(-1);
@@ -879,26 +961,68 @@ impl Transport {
         }
         match message.kind {
             MessageKind::Event => {
-                self.received[owner as usize].insert(message.sequence);
+                let (sequence, onset) = (message.sequence, message.onset_us);
+                let (heard, repaired) = self.inbox.event(owner as usize, sequence, onset);
                 if let (true, Some(session)) = (marker, self.session.as_mut()) {
-                    let item = ItemId {
-                        owner,
-                        sequence: message.sequence,
-                    };
+                    let item = ItemId { owner, sequence };
                     session.on_marker(item, wire);
+                } else if !marker && heard != Heard::Duplicate {
+                    // One logical input, however many copies and repairs arrive.
+                    let id = InputId {
+                        owner: MemberIndex(owner as u32),
+                        sequence,
+                    };
+                    self.inbox.input(InputDelivery {
+                        id,
+                        uid: self.session.as_ref().and_then(|s| s.member_uid(owner)),
+                        seating: self.seat_base,
+                        onset: UtcMicros(onset),
+                        received_ns: t_ns,
+                        repaired,
+                        pose: Pose(message.pose),
+                        position: Position {
+                            lat: message.lat,
+                            lon: message.lon,
+                            hae: message.hae,
+                        },
+                        ce: message.ce,
+                        le: message.le,
+                    });
                 }
             }
             // A state with stale before start withdraws its sender's track: it is leaving.
             MessageKind::State if message.stale_us < message.time_us => {
+                self.inbox.end(message.sender as usize, t_ns);
                 if let Some(session) = self.session.as_mut() {
                     session.on_drop_track(message.sender, t_ns, &mut self.session_out);
                 }
             }
-            // Any other state shows its sender transmitting.
+            // Any other state shows its sender transmitting, and is its newest pose
+            // unless a newer one was already heard.
             MessageKind::State => {
                 if let Some(session) = self.session.as_mut() {
                     session.heard_member(message.sender, t_ns);
                 }
+                self.inbox.state(AvatarSample {
+                    member: MemberIndex(message.sender as u32),
+                    uid: self
+                        .session
+                        .as_ref()
+                        .and_then(|s| s.member_uid(message.sender)),
+                    seating: self.seat_base,
+                    sequence: message.sequence,
+                    sample: UtcMicros(message.sample_us),
+                    received_ns: t_ns,
+                    pose: Pose(message.pose),
+                    velocity: message.velocity,
+                    position: Position {
+                        lat: message.lat,
+                        lon: message.lon,
+                        hae: message.hae,
+                    },
+                    ce: message.ce,
+                    le: message.le,
+                });
             }
             MessageKind::Control => {
                 if let Some(session) = self.session.as_mut() {
@@ -909,15 +1033,17 @@ impl Transport {
                 // anything at or below it that has not arrived is lost, so ask for it, unless
                 // a request to that owner already waits.
                 let highest = message.highest_sequence;
-                let have = &self.received[owner as usize];
+                // From GAP_SEARCH below the newest to the newest, both included, and never
+                // below the window's floor: what is older than that is not asked for.
                 let missing: Vec<i64> = ((highest - GAP_SEARCH).max(1)..=highest)
-                    .filter(|sequence| !have.contains(sequence))
+                    .filter(|sequence| !self.inbox.has(owner as usize, *sequence))
                     .take(MAX_REPAIR_LIST)
                     .collect();
                 let asked = |queued: &CotMessage| queued.request_owner == owner;
                 if !missing.is_empty() && !self.repair_requests.iter().any(asked) {
                     let mut request = self.base(MessageKind::RepairRequest, t_ns);
                     request.request_owner = owner;
+                    self.inbox.asked(owner as usize, &missing);
                     request.missing = missing;
                     self.repair_requests.push_back(request);
                 }
@@ -959,7 +1085,7 @@ impl Transport {
         if self.seat_base != session.seat_base() {
             self.seat_base = session.seat_base();
             std::mem::swap(&mut self.codec, &mut self.other_seating);
-            self.received.iter_mut().for_each(HashSet::clear);
+            self.inbox.reseat();
             self.repair_requests.clear();
         }
         if let Some((active, standby)) = self.config.authority_headroom {
@@ -992,6 +1118,12 @@ impl Transport {
             self.queue_urgent(wire, MessageKind::State as i32, self.state_sequence, false);
         }
         self.was_leaving = leaving;
+        // A member the roster no longer lists as present has no track to show.
+        let present = self.session.as_ref().map_or(0, Session::present_mask);
+        for gone in (0..64).filter(|i| self.present & !present & (1 << i) != 0) {
+            self.inbox.end(gone, t_ns);
+        }
+        self.present = present;
         self.last_index = index.or(if leaving { self.last_index } else { None });
         if let Some(index) = index {
             self.id = index;
@@ -1062,6 +1194,13 @@ impl Transport {
             encode_ns,
         });
         self.events.insert(sequence, wire.clone());
+        // Only the newest EVENTS_KEPT can be resent; an older one has left every
+        // receiver's repair search long since.
+        let aged = sequence - EVENTS_KEPT as i64;
+        if self.events.remove(&aged).is_some() {
+            self.last_resend.remove(&aged);
+            self.usage.events_evicted += 1;
+        }
         self.queue_urgent(wire.clone(), MessageKind::Event as i32, sequence, true);
         wire
     }
@@ -1107,6 +1246,18 @@ impl Transport {
                      input has already waited {waited:.1} ms of its 100 ms bound. If inputs \
                      arrive this fast in normal play, raise max_events_per_s together with \
                      urgent_reserve_bits (see TransportConfig::review).",
+                    Refusal::LedgerFull.meaning()
+                )
+            });
+            return Err(Refusal::LedgerFull);
+        }
+        if self.copies.len() + self.config.copies as usize > URGENT_HELD {
+            let (queued, max) = (self.copies.len(), URGENT_HELD);
+            self.advise("send_input", Some(Refusal::LedgerFull), || {
+                format!(
+                    "send_input refused ({}): {queued} urgent copies already wait for an \
+                     opportunity and {max} may. The ledger is refusing urgent frames (see \
+                     frames_deferred); call again once the queue drains.",
                     Refusal::LedgerFull.meaning()
                 )
             });
@@ -1200,6 +1351,11 @@ impl Transport {
     /// Closes the send opportunity: the urgent copies due, oldest first, then, for a
     /// play-ready device, its summary, calibration, avatar state and repair traffic.
     pub fn finish(&mut self, t_ns: u64) {
+        self.send_due(t_ns);
+        self.bound();
+    }
+
+    fn send_due(&mut self, t_ns: u64) {
         // An urgent copy the ledger refuses waits an opportunity.
         let mut waiting = VecDeque::new();
         while let Some(copy) = self.copies.pop_front() {

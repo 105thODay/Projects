@@ -778,6 +778,7 @@ pub fn run(args: &Args) -> Result<(), String> {
     let mut choice_rng = Rng(seed ^ 0xC401CE);
     let mut next_event_ns = config.warmup_ns + rng.exponential_ns(config.input_hz);
     let mut next_marker_ns = config.warmup_ns + rng.exponential_ns(config.marker_hz);
+    let mut delivered = Vec::new();
     let mut next_delete_ns = config.warmup_ns + rng.exponential_ns(config.delete_hz);
     let mut inputs_delayed = 0u64;
     let mut input_waiting = false;
@@ -873,6 +874,9 @@ pub fn run(args: &Args) -> Result<(), String> {
             writeln!(wire.tx, "{row}").map_err(io)?;
         }
 
+        // A test device shows nothing; it drains what a renderer would, so the wait is timed.
+        delivered.clear();
+        transport.take_deliveries(now, &mut delivered);
         let ready = transport.begin(now);
         if let Some(error) = transport.session().and_then(|s| s.storage_error()) {
             stop.store(true, Ordering::Relaxed);
@@ -981,6 +985,7 @@ pub fn run(args: &Args) -> Result<(), String> {
         .join()
         .map_err(|_| "receiver thread panicked".to_string())?
         .map_err(|e| format!("receiver: {e}"))?;
+    let usage = transport.usage(start.elapsed().as_nanos() as u64);
     let stats = &transport.stats;
     let by_class = |counts: &[u64; 4]| -> BTreeMap<&'static str, u64> {
         [Class::Urgent, Class::State, Class::Control, Class::Repair]
@@ -1011,6 +1016,10 @@ pub fn run(args: &Args) -> Result<(), String> {
             "heard_before_admission": stats.before_admission,
             "from_non_members": stats.not_member,
             "from_other_seating": stats.stale_seating,
+            "inputs_delivered": usage.inputs_delivered,
+            "dequeue_worst_ns": usage.dequeue_worst_ns,
+            "events_expired": usage.events_expired,
+            "trace_dropped": usage.trace_dropped,
             "session": transport.session().map(|s| s.summary()),
             "indications": indications,
             "diagnostics": advised,

@@ -606,23 +606,120 @@ pub trait RealTime {
     fn send_input(&mut self, onset: UtcMicros, payload: &[u8]) -> Result<InputId, Refusal>;
 }
 
-/// What the core delivers to a renderer besides indications. Proposed, as `RealTime` is.
+/// What the transport hands a renderer besides indications (HICD 5.8): drain it with
+/// `Transport::take_deliveries`. Proposed, as `RealTime` is; built 2 January 2027.
+///
+/// Two clocks appear and must not be mixed. `sample` and `onset` are the sender's UTC, in
+/// microseconds, as good as that device's clock. `received_ns` is this device's own clock,
+/// the one its caller passes to `Transport::heard`. Nothing here is a display time: the
+/// renderer stamps that itself. Positions are WGS-84 degrees and meters above the
+/// ellipsoid; `ce` and `le` are the circular and linear error in meters as the sender
+/// reported them, and 0 means the sender claimed no error, not that none was given.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Delivery {
-    /// A member's newest avatar state.
-    Avatar {
+    /// A member's newest avatar state: at most one for each member in a drain, however
+    /// many arrived, and never one older than the last delivered.
+    Avatar(AvatarSample),
+    /// A member's urgent input, delivered once however many copies and repairs arrived.
+    Input(InputDelivery),
+    /// A member's track ended: it left, or the roster dropped it. Forget its pose.
+    TrackEnded {
         member: MemberIndex,
-        sample: UtcMicros,
-        pose: Pose,
-        velocity: [f64; 3],
-    },
-    /// A member's urgent input, delivered once however many copies arrived.
-    Input {
-        id: InputId,
-        onset: UtcMicros,
-        payload: Vec<u8>,
+        received_ns: u64,
     },
 }
+
+/// One avatar state as heard.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AvatarSample {
+    pub member: MemberIndex,
+    /// The member's identifier, when the session knows the seat.
+    pub uid: Option<Uid>,
+    /// Which seating `member` belongs to: 0 before a cell start reseats the members, the
+    /// start record's epoch after it. Never join samples across two seatings.
+    pub seating: u32,
+    /// The sender's state sequence: higher is newer within one run of the sender.
+    pub sequence: i64,
+    /// When the sender measured the pose, its UTC.
+    pub sample: UtcMicros,
+    /// When this device heard it, its own clock.
+    pub received_ns: u64,
+    pub pose: Pose,
+    /// Meters a second in the mission frame. The wire carries no angular velocity.
+    pub velocity: [f64; 3],
+    pub position: Position,
+    pub ce: f64,
+    pub le: f64,
+}
+
+/// One urgent input as heard. The wire carries a pose and a position with it and no
+/// application payload (Decided 2 January 2027); `RealTime::send_input`'s opaque payload
+/// stays a proposal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InputDelivery {
+    pub id: InputId,
+    pub uid: Option<Uid>,
+    pub seating: u32,
+    /// When the person acted, the sender's UTC.
+    pub onset: UtcMicros,
+    pub received_ns: u64,
+    /// The copy delivered answered a repair request of this device: it is late.
+    pub repaired: bool,
+    pub pose: Pose,
+    pub position: Position,
+    pub ce: f64,
+    pub le: f64,
+}
+
+/// How much the transport holds and what it has had to discard (HICD 5.9). Every growing
+/// collection has a limit; this reports where each stands. A count of discards that rises
+/// means the host is not draining, or the limit is too small for the workload.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// Deliveries waiting for `take_deliveries`, the most that ever waited, and inputs
+    /// discarded because `DELIVERIES_HELD` were already waiting.
+    pub deliveries: usize,
+    pub deliveries_peak: usize,
+    pub deliveries_dropped: u64,
+    /// Trace records waiting for `take_trace`, the peak, and records discarded at
+    /// `TRACE_HELD`. A discarded `Sent` record is a frame that never reached the air.
+    pub trace: usize,
+    pub trace_peak: usize,
+    pub trace_dropped: u64,
+    /// Diagnostics waiting, and those discarded at `DIAGNOSTICS_HELD`.
+    pub diagnostics: usize,
+    pub diagnostics_dropped: u64,
+    /// This device's own events kept for resending, and those aged out of `EVENTS_KEPT`.
+    pub events_kept: usize,
+    pub events_evicted: u64,
+    /// The widest receive window any owner needed, and the sequences that left a window
+    /// without ever arriving: inputs lost for good.
+    pub receive_window_peak: usize,
+    pub events_expired: u64,
+    /// Urgent copies waiting for their opportunity, the peak, and the oldest's age.
+    pub urgent_queued: usize,
+    pub urgent_peak: usize,
+    pub oldest_urgent_ns: u64,
+    /// Repair requests and resends this device still owes.
+    pub repairs_owed: usize,
+    /// How long inputs waited between `heard` and `take_deliveries`: total, worst, count.
+    pub dequeue_wait_ns: u64,
+    pub dequeue_worst_ns: u64,
+    pub inputs_delivered: u64,
+}
+
+/// The limits behind `Usage` (HICD 5.9). Starting points, not measurements.
+pub const DELIVERIES_HELD: usize = 256;
+pub const TRACE_HELD: usize = 4096;
+pub const DIAGNOSTICS_HELD: usize = 256;
+pub const EVENTS_KEPT: usize = 1024;
+/// Sequences remembered for each owner: anything older counts as already heard, so a
+/// copy that old can never become a new action.
+pub const RECEIVE_WINDOW: usize = 1024;
+/// Avatar samples kept for each member, for interpolation.
+pub const POSE_HISTORY: usize = 32;
+/// Urgent copies that may wait: past it `send_input` refuses until the queue drains.
+pub const URGENT_HELD: usize = 64;
 
 #[cfg(test)]
 mod tests {

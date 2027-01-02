@@ -1,7 +1,9 @@
 //! What a device may do, and when (HICD 4.15): the lobby's input lock, the match start,
 //! a missed start record, a newcomer before it is play-ready, a departure and a close.
 //! Transports with sessions exchange frames in memory through public calls only.
-use ar_net::api::{AdmissionPolicy, CellMode, Indication, Pose, Position, Profile, Refusal};
+use ar_net::api::{
+    AdmissionPolicy, CellMode, Delivery, Indication, Pose, Position, Profile, Refusal,
+};
 use ar_net::session::{Session, SessionConfig};
 use ar_net::transport::{Avatar, Fix, Trace, Transport, TransportConfig};
 use cot_codec::MessageKind;
@@ -291,6 +293,10 @@ fn inputs_lock_again_for_a_newcomer_a_leaver_and_a_closed_session() {
     assert_eq!(net.input(late), Ok(1));
     net.run(9);
     // A member that leaves loses every capability and is told so.
+    let seat = net.devices[3].index().unwrap();
+    let mut before = Vec::new();
+    let now = net.now();
+    net.devices[0].take_deliveries(now, &mut before);
     net.devices[3]
         .session_call(|s, _| s.leave_session())
         .unwrap()
@@ -299,6 +305,29 @@ fn inputs_lock_again_for_a_newcomer_a_leaver_and_a_closed_session() {
     assert_eq!(net.can(3), Default::default());
     assert!(net.told_input(3, false));
     assert_eq!(net.input(3), Err(Refusal::NotMember));
+    // The renderer on another device had its pose, named by seat, identifier and
+    // seating, and is told the track ended.
+    let its_pose = before.iter().find_map(|d| match d {
+        Delivery::Avatar(sample) if sample.member.0 as i32 == seat => Some(sample),
+        _ => None,
+    });
+    let its_pose = its_pose.expect("device 3's pose was delivered");
+    assert_eq!(
+        its_pose.uid.map(|uid| format!("{:08x}", uid.0)),
+        Some(uid(3))
+    );
+    assert_ne!(its_pose.seating, 0, "a cell start reseated the members");
+    net.run(9);
+    let mut after = Vec::new();
+    let now = net.now();
+    net.devices[0].take_deliveries(now, &mut after);
+    let ended =
+        |d: &Delivery| matches!(d, Delivery::TrackEnded { member, .. } if member.0 as i32 == seat);
+    assert_eq!(after.iter().filter(|d| ended(d)).count(), 1);
+    assert!(net.devices[0]
+        .pose_history(its_pose.member)
+        .next()
+        .is_none());
     // The writer closes the session: every device loses its inputs and is told.
     net.run(180);
     let writer = (0..net.devices.len())

@@ -228,7 +228,17 @@ pub struct Counters {
     pub revisions_replayed: u64,
     /// From this device's first fetch to its marker map confirmed, nanoseconds; 0 until then.
     pub map_wait_ns: u64,
+    /// Discarded at a limit (HICD 5.9): indications and diagnostics the application did
+    /// not drain, and join requests beyond `JOINS_HELD`.
+    pub indications_dropped: u64,
+    pub diagnostics_dropped: u64,
+    pub joins_dropped: u64,
 }
+
+/// Limits on what the session holds for the application (HICD 5.9).
+pub const INDICATIONS_HELD: usize = 1024;
+/// Join requests on hand: one for each seat a session can ever issue.
+pub const JOINS_HELD: usize = 64;
 
 /// One device's view of one session. The fields fall in five groups: what the caller reads,
 /// the record, the retained set, the leader's side, and the newcomer's side.
@@ -485,6 +495,12 @@ impl Session {
     /// The session is still a lobby: no inputs and no markers until `start_match`.
     pub fn in_lobby(&self) -> bool {
         self.phase == Phase::Lobby
+    }
+
+    /// The identifier of the device that holds, or held, roster index `index`.
+    pub fn member_uid(&self, index: i32) -> Option<Uid> {
+        let uid = self.roster.get(usize::try_from(index).ok()?)?;
+        parse_uid(uid).map(Uid)
     }
 
     /// The roster index of a present member, by its identifier.
@@ -1779,11 +1795,31 @@ impl Session {
         Ok(frame)
     }
 
+    /// Holds what the application drains to its limits: the oldest goes, and is counted.
+    fn bound(&mut self) {
+        if self.indications.len() > INDICATIONS_HELD {
+            let excess = self.indications.len() - INDICATIONS_HELD;
+            self.indications.drain(..excess);
+            self.counters.indications_dropped += excess as u64;
+        }
+        let diagnostics = self.diagnostics.get_mut();
+        if diagnostics.len() > crate::api::DIAGNOSTICS_HELD {
+            let excess = diagnostics.len() - crate::api::DIAGNOSTICS_HELD;
+            diagnostics.drain(..excess);
+            self.counters.diagnostics_dropped += excess as u64;
+        }
+        while self.pending_joins.len() > JOINS_HELD {
+            self.pending_joins.pop_last();
+            self.counters.joins_dropped += 1;
+        }
+    }
+
     // ------------------------------------------------------------------------- the clock
 
     /// Advances the session to `t_ns` and pushes the frames it wants sent now to `out`.
     pub fn tick(&mut self, t_ns: u64, out: &mut Vec<Outgoing>) {
         self.clock_ns = self.clock_ns.max(t_ns);
+        self.bound();
         if self.succession.is_some() {
             self.authority_tick(t_ns, out);
         }

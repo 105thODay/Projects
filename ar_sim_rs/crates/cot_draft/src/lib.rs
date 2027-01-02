@@ -102,6 +102,44 @@ pub struct JoinRequest {
     pub time_us: i64,
 }
 
+/// The leader's or writer's answer to a join request it will not grant now (HICD 4.17).
+/// `reason` is one of the `answer` codes; `number` gives the count the reason turns on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JoinAnswer {
+    pub session: u32,
+    pub candidate: String,
+    pub sender: String,
+    pub reason: u8,
+    pub number: u32,
+    pub time_us: i64,
+}
+
+/// Why a join request waits (`JoinAnswer::reason`).
+pub mod answer {
+    /// Every seat the capacity allows is taken; `number` is the capacity.
+    pub const ROSTER_FULL: u8 = 1;
+    /// The session has issued all 64 roster indices; no new device can ever join it.
+    pub const INDICES_SPENT: u8 = 2;
+    /// The admission policy is closed: returning members only.
+    pub const CLOSED: u8 = 3;
+    /// The policy is sponsored and no present member has vouched yet.
+    pub const NEEDS_SPONSOR: u8 = 4;
+    /// The candidate does not advertise TAK version 1 with this extension.
+    pub const INCAPABLE: u8 = 5;
+}
+
+/// A lobby member's count of the members it hears, for the party leader's seat order
+/// (HICD 4.12). Sent once a second while the session is a lobby.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HearingReport {
+    pub session: u32,
+    pub sender: String,
+    /// The roster epoch the count was taken at.
+    pub epoch: u32,
+    pub hears: u32,
+    pub time_us: i64,
+}
+
 /// The end of a catch-up: every retained item the leader holds, so a newcomer can tell what it missed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Barrier {
@@ -143,6 +181,8 @@ pub enum Draft {
     Barrier(Barrier),
     CatchupRequest(CatchupRequest),
     Delete(MarkerDelete),
+    Answer(JoinAnswer),
+    Hearing(HearingReport),
 }
 
 impl Draft {
@@ -155,6 +195,8 @@ impl Draft {
             Draft::Barrier(_) => 12,
             Draft::CatchupRequest(_) => 13,
             Draft::Delete(_) => 14,
+            Draft::Answer(_) => 16,
+            Draft::Hearing(_) => 17,
         }
     }
 
@@ -166,6 +208,8 @@ impl Draft {
             Draft::Barrier(m) => m.session,
             Draft::CatchupRequest(m) => m.session,
             Draft::Delete(m) => m.session,
+            Draft::Answer(m) => m.session,
+            Draft::Hearing(m) => m.session,
         }
     }
 }
@@ -526,6 +570,43 @@ pub fn encode(draft: &Draft) -> Vec<u8> {
             callsign: None,
             platform: None,
         }),
+        Draft::Answer(m) => tak(Envelope {
+            kind: "t-x-ar-a",
+            uid: format!("{}.a.{}", m.sender, m.candidate),
+            time_us: m.time_us,
+            stale_us: m.time_us + 10_000_000,
+            how: "m-g",
+            xml: element(
+                "ara",
+                &[
+                    ("s", format!("{:08x}", m.session)),
+                    ("o", m.candidate.clone()),
+                    ("sd", m.sender.clone()),
+                    ("rc", m.reason.to_string()),
+                    ("n", m.number.to_string()),
+                ],
+            ),
+            callsign: None,
+            platform: None,
+        }),
+        Draft::Hearing(m) => tak(Envelope {
+            kind: "t-x-ar-h",
+            uid: format!("{}.h", m.sender),
+            time_us: m.time_us,
+            stale_us: m.time_us + 10_000_000,
+            how: "m-g",
+            xml: element(
+                "arh",
+                &[
+                    ("s", format!("{:08x}", m.session)),
+                    ("sd", m.sender.clone()),
+                    ("me", m.epoch.to_string()),
+                    ("n", m.hears.to_string()),
+                ],
+            ),
+            callsign: None,
+            platform: None,
+        }),
         Draft::CatchupRequest(m) => tak(Envelope {
             kind: "t-x-ar-q",
             uid: format!("{}.q", m.requester),
@@ -579,13 +660,15 @@ pub fn encode(draft: &Draft) -> Vec<u8> {
 
 // ----------------------------------------------------------------------------- decode
 
-const DRAFT_TYPES: [&str; 8] = [
+const DRAFT_TYPES: [&str; 10] = [
     "t-x-ar-v",
     "t-x-ar-v2",
     "t-x-ar-v3",
     "t-x-ar-m",
     "t-x-ar-j",
     "t-x-ar-b",
+    "t-x-ar-a",
+    "t-x-ar-h",
     "t-x-ar-q",
     "t-x-d-d",
 ];
@@ -722,6 +805,21 @@ pub fn decode(wire: &[u8]) -> Result<Draft, DecodeError> {
             tombstones: parse_items(&get("arb", "ti")?)?,
             time_us,
         })),
+        "t-x-ar-a" => Ok(Draft::Answer(JoinAnswer {
+            session: hex8(&get("ara", "s")?, "session")?,
+            candidate: participant(&get("ara", "o")?, "candidate")?,
+            sender: participant(&get("ara", "sd")?, "sender")?,
+            reason: number(&get("ara", "rc")?, "reason")?,
+            number: number(&get("ara", "n")?, "number")?,
+            time_us,
+        })),
+        "t-x-ar-h" => Ok(Draft::Hearing(HearingReport {
+            session: hex8(&get("arh", "s")?, "session")?,
+            sender: participant(&get("arh", "sd")?, "sender")?,
+            epoch: number(&get("arh", "me")?, "epoch")?,
+            hears: number(&get("arh", "n")?, "hears")?,
+            time_us,
+        })),
         "t-x-ar-q" => Ok(Draft::CatchupRequest(CatchupRequest {
             session: hex8(&get("arq", "s")?, "session")?,
             requester: participant(&get("arq", "sd")?, "requester")?,
@@ -811,6 +909,21 @@ mod tests {
                 tak_version: 1,
                 extensions: vec![AR_EXTENSION_ID],
                 sponsor: Some(roster(2)[1].clone()),
+                time_us: 1_794_577_632_000_000,
+            }),
+            Draft::Answer(JoinAnswer {
+                session: 0x8902_5cc1,
+                candidate: "a9162e74".into(),
+                sender: roster(1)[0].clone(),
+                reason: answer::ROSTER_FULL,
+                number: 64,
+                time_us: 1_794_577_632_000_000,
+            }),
+            Draft::Hearing(HearingReport {
+                session: 0x8902_5cc1,
+                sender: roster(2)[1].clone(),
+                epoch: 9,
+                hears: 63,
                 time_us: 1_794_577_632_000_000,
             }),
             Draft::Barrier(Barrier {

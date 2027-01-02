@@ -164,6 +164,30 @@ impl Ledger {
         }
     }
 
+    /// Bits of the rolling second still unspent at `now_ns`.
+    pub fn free_bits(&mut self, now_ns: u64) -> u64 {
+        self.expire(now_ns);
+        self.limit_bits.saturating_sub(self.spent.iter().sum())
+    }
+
+    /// How long from `now_ns` until `bits` more fit under the limit, as older frames leave
+    /// the rolling second; 0 if they fit now. More than the limit never fits: then the
+    /// wait is a full second, and the caller must send less.
+    pub fn wait_for(&mut self, now_ns: u64, bits: u64) -> u64 {
+        self.expire(now_ns);
+        let mut total: u64 = self.spent.iter().sum();
+        if total + bits <= self.limit_bits {
+            return 0;
+        }
+        for (start, frame, _) in &self.entries {
+            total -= frame;
+            if total + bits <= self.limit_bits {
+                return (start + WINDOW_NS).saturating_sub(now_ns);
+            }
+        }
+        WINDOW_NS
+    }
+
     /// Charges a frame that started now.
     pub fn charge(&mut self, now_ns: u64, bits: u64, class: Class) {
         self.expire(now_ns);
@@ -178,6 +202,22 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wait_for_room_is_the_time_until_enough_frames_leave_the_second() {
+        let mut ledger = Ledger::new(200_000, 86_184, 32_000);
+        ledger.charge(0, 150_000, Class::Urgent);
+        ledger.charge(500_000_000, 40_000, Class::Urgent);
+        assert_eq!(ledger.free_bits(600_000_000), 10_000);
+        assert_eq!(ledger.wait_for(600_000_000, 10_000), 0);
+        // 30,000 more fit once the first frame is a second old.
+        assert_eq!(ledger.wait_for(600_000_000, 30_000), 400_000_000);
+        // 170,000 more need the second frame gone too.
+        assert_eq!(ledger.wait_for(600_000_000, 170_000), 900_000_000);
+        // More than the limit never fits.
+        assert_eq!(ledger.wait_for(600_000_000, 200_001), WINDOW_NS);
+        assert_eq!(ledger.free_bits(1_500_000_000), 200_000);
+    }
 
     #[test]
     fn state_cannot_spend_the_urgent_reserve_or_the_repair_share() {

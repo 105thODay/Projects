@@ -3,7 +3,7 @@
 use ar_net::api::{
     AdmissionPolicy, CellMode, Dissolved, Indication, MarkerChange, Profile, Refusal, Uid,
 };
-use ar_net::api::{ItemId, Outcome, RequestId};
+use ar_net::api::{ItemId, JoinWait, Outcome, RequestId};
 use ar_net::session::{Outgoing, Session, SessionConfig, State};
 use cot_draft::authority::Action;
 use cot_draft::authority::MarkerPoint;
@@ -73,8 +73,17 @@ impl Net {
 
     /// A lobby of `members` devices, all admitted by the party leader and play-ready.
     fn gather(members: usize, root: Option<PathBuf>) -> Self {
+        Net::seating(members, root, 64)
+    }
+
+    /// The same, with room for `capacity` members present at once.
+    fn seating(members: usize, root: Option<PathBuf>, capacity: u32) -> Self {
+        let leader = SessionConfig {
+            capacity,
+            ..config(0)
+        };
         let mut net = Net {
-            peers: vec![Session::lobby(config(0), 0)],
+            peers: vec![Session::lobby(leader, 0)],
             queue: Vec::new(),
             seen: vec![Vec::new()],
             now: 0,
@@ -508,6 +517,127 @@ fn the_writer_warns_as_the_roster_indices_run_low() {
     assert!(
         low[0].message.starts_with("8 of the session's 64"),
         "{low:?}"
+    );
+    // Every member's application was told at eight left.
+    let told = |net: &Net, id: usize, left: u32| {
+        net.seen[id].contains(&Indication::RosterIndicesLow { left })
+    };
+    assert!((0..7).all(|id| told(&net, id, 8)) && !told(&net, 3, 9));
+    let seats = net.peers[2].seats();
+    assert_eq!(
+        (seats.present, seats.issued, seats.indices_left),
+        (7, 56, 8)
+    );
+    assert_eq!((seats.open_to_new, seats.open_to_returning), (8, 49));
+
+    // Eight more devices come and go: the indices are spent with seven members present.
+    let mut last = 0;
+    for _ in 56..64 {
+        last = net.add();
+        join_time(&mut net, last);
+        assert!(net.member(last));
+        let index = net.peers[last].index().unwrap();
+        net.peers[last].leave_session().unwrap();
+        for peer in 0..7 {
+            let mut out = Vec::new();
+            net.peers[peer].on_drop_track(index, net.now, &mut out);
+            net.queue.extend(out.into_iter().map(|frame| (peer, frame)));
+        }
+        net.run(&[0, 1, 2, 3, 4, 5, 6], 1500);
+    }
+    let seats = net.peers[0].seats();
+    assert_eq!(
+        (seats.present, seats.issued, seats.indices_left),
+        (7, 64, 0)
+    );
+    assert_eq!((seats.open_to_new, seats.open_to_returning), (0, 57));
+    assert!((0..7).all(|id| told(&net, id, 0)));
+    // No device that arrived after the start ever took a voting seat.
+    assert_eq!(net.peers[0].voter_mask().unwrap() >> 7, 0);
+    // A device the session has never seen is told why it cannot enter: not that the
+    // session is full, which it is not, but that its indices are spent.
+    let fresh = net.add();
+    let active = [0, 1, 2, 3, 4, 5, 6, fresh];
+    net.run(&active, 3000);
+    assert!(!net.member(fresh));
+    let waits = net.seen[fresh]
+        .iter()
+        .filter(|i| matches!(i, Indication::JoinWaiting(_)));
+    assert_eq!(waits.count(), 1);
+    assert_eq!(net.peers[fresh].join_wait(), Some(JoinWait::IndicesSpent));
+    // A member that left can still come back to its own index.
+    net.peers[last].request_join(net.now).unwrap();
+    let back = [0, 1, 2, 3, 4, 5, 6, last];
+    net.run(&back, 3000);
+    assert!(net.member(last));
+    assert_eq!(net.peers[0].seats().present, 8);
+}
+
+#[test]
+fn a_candidate_that_waits_is_told_why() {
+    // A full session: capacity eight, eight present.
+    let mut net = Net::seating(7, None, 8);
+    net.peers[0].set_cell_mode(CellMode::Volatile);
+    net.start(Profile::Cell, AdmissionPolicy::Open).unwrap();
+    net.run(&[0, 1, 2, 3, 4, 5, 6], 300);
+    let eighth = net.add();
+    join_time(&mut net, eighth);
+    assert!(net.member(eighth));
+    let ninth = net.add();
+    let everyone = net.all();
+    net.run(&everyone, 2500);
+    assert!(!net.member(ninth));
+    assert_eq!(
+        net.peers[ninth].join_wait(),
+        Some(JoinWait::RosterFull { capacity: 8 })
+    );
+    let seats = net.peers[0].seats();
+    assert_eq!(
+        (seats.present, seats.capacity, seats.open_to_new),
+        (8, 8, 0)
+    );
+    assert!(seats.indices_left > 0, "full by capacity, not by indices");
+    // A seat frees, and the candidate that kept asking takes it.
+    let index = net.peers[eighth].index().unwrap();
+    net.peers[eighth].leave_session().unwrap();
+    for peer in 0..7 {
+        let mut out = Vec::new();
+        net.peers[peer].on_drop_track(index, net.now, &mut out);
+        net.queue.extend(out.into_iter().map(|frame| (peer, frame)));
+    }
+    net.run(&everyone, 4000);
+    assert!(net.member(ninth));
+    assert_eq!(net.peers[ninth].join_wait(), None);
+
+    // The policy's own reasons.
+    for (policy, why) in [
+        (AdmissionPolicy::Closed, JoinWait::Closed),
+        (AdmissionPolicy::Sponsored, JoinWait::NeedsSponsor),
+    ] {
+        let mut net = Net::lobby(7);
+        net.start(Profile::Cell, policy).unwrap();
+        net.run(&[0, 1, 2, 3, 4, 5, 6], 300);
+        let late = net.add();
+        let everyone = net.all();
+        net.run(&everyone, 2500);
+        assert_eq!(net.peers[late].join_wait(), Some(why), "{policy:?}");
+        let told = net.seen[late]
+            .iter()
+            .filter(|i| matches!(i, Indication::JoinWaiting(_)));
+        assert_eq!(told.count(), 1, "told once, not every second");
+    }
+
+    // Nobody answers at all: after ten seconds the candidate says so.
+    let mut net = Net::lobby(1);
+    let alone = net.add();
+    net.run(&[alone], 12_000);
+    let waited = net.seen[alone].iter().find_map(|i| match i {
+        Indication::JoinWaiting(JoinWait::NoAnswer { waited_ms }) => Some(*waited_ms),
+        _ => None,
+    });
+    assert!(
+        waited.is_some_and(|ms| (10_000..12_000).contains(&ms)),
+        "{waited:?}"
     );
 }
 

@@ -31,8 +31,9 @@ use cot_codec::{CotCodec, CotMessage, MessageKind, Operation, WireForm, ENTITY_S
 use cot_draft::{Draft, ItemId};
 
 use crate::api::{
-    AvatarSample, Delivery, Diagnostic, Indication, InputDelivery, InputId, MemberIndex, Pose,
-    Position, Refusal, Usage, UtcMicros, DIAGNOSTICS_HELD, EVENTS_KEPT, TRACE_HELD, URGENT_HELD,
+    AvatarSample, Delivery, Diagnostic, Indication, InputDelivery, InputId, MemberIndex, Pacing,
+    Pose, Position, Refusal, Usage, UtcMicros, DIAGNOSTICS_HELD, EVENTS_KEPT, TRACE_HELD,
+    URGENT_HELD,
 };
 use crate::delivery::{Heard, Inbox};
 use crate::ledger::{Class, Ledger};
@@ -255,6 +256,8 @@ pub struct Stats {
     pub own_dropped: u64,
     pub before_admission: u64,
     pub not_member: u64,
+    /// Frames the ledger made wait at least once; `deferred` counts every refusal.
+    pub frames_delayed: u64,
     /// Frames dropped because they were sent under the other seating (disposition 4).
     pub stale_seating: u64,
     pub events_created: u64,
@@ -264,6 +267,8 @@ pub struct Stats {
 struct Copy {
     /// When it was queued, on the caller's clock.
     queued_ns: u64,
+    /// The ledger has refused it at least once.
+    delayed: bool,
     due_tick: u64,
     wire: Arc<Vec<u8>>,
     kind: i32,
@@ -305,6 +310,8 @@ fn draft_sequence(draft: &Draft) -> (i32, i64) {
         Draft::Barrier(m) => (-2, (m.markers.len() + m.tombstones.len()) as i64),
         Draft::CatchupRequest(m) => (-2, m.missing.len() as i64),
         Draft::Delete(m) => (m.deleter, m.target.sequence),
+        Draft::Answer(m) => (-2, i64::from(m.reason)),
+        Draft::Hearing(m) => (-2, i64::from(m.hears)),
     }
 }
 
@@ -579,6 +586,35 @@ impl Transport {
         self.inbox.history(member.0 as usize)
     }
 
+    /// What stands between now and one more roster record (HICD 4.12). Each admission in
+    /// a lobby sends the whole roster three times, so approvals that come faster than the
+    /// ledger allows queue behind one another and delay the start. A host admits the next
+    /// candidate when `admit_wait_ns` is 0.
+    pub fn pacing(&mut self, t_ns: u64) -> Pacing {
+        let overhead = self.config.overhead_bytes;
+        let charged = |bytes: usize| (bytes as u64 + overhead) * 8;
+        let copies = u64::from(self.config.copies);
+        let record = self.session.as_ref().map_or(0, Session::record_bytes);
+        let record_bits = if record == 0 {
+            0
+        } else {
+            charged(record) * copies
+        };
+        let queued_bits: u64 = self
+            .copies
+            .iter()
+            .map(|copy| charged(copy.wire.len()))
+            .sum();
+        Pacing {
+            free_bits: self.ledger.free_bits(t_ns),
+            record_bits,
+            queued_bits,
+            admit_wait_ns: self.ledger.wait_for(t_ns, queued_bits + record_bits),
+            frames_delayed: self.stats.frames_delayed,
+            deferrals: self.stats.deferred.iter().sum(),
+        }
+    }
+
     /// What this transport holds now and what it has discarded (HICD 5.9).
     pub fn usage(&self, t_ns: u64) -> Usage {
         let oldest = self.copies.iter().map(|copy| copy.queued_ns).min();
@@ -719,6 +755,7 @@ impl Transport {
         for copy in 0..copies {
             self.copies.push_back(Copy {
                 queued_ns: self.clock_ns,
+                delayed: false,
                 due_tick: self.tick + u64::from(copy),
                 wire: wire.clone(),
                 kind,
@@ -850,6 +887,8 @@ impl Transport {
                     Draft::Record(m) => m.leader == *uid,
                     Draft::Barrier(m) => m.sender == *uid,
                     Draft::Delete(m) => m.deleter == my_index && my_index >= 0,
+                    Draft::Answer(m) => m.sender == *uid,
+                    Draft::Hearing(m) => m.sender == *uid,
                 };
                 if own {
                     self.stats.own_dropped += 1;
@@ -1358,7 +1397,7 @@ impl Transport {
     fn send_due(&mut self, t_ns: u64) {
         // An urgent copy the ledger refuses waits an opportunity.
         let mut waiting = VecDeque::new();
-        while let Some(copy) = self.copies.pop_front() {
+        while let Some(mut copy) = self.copies.pop_front() {
             let due = copy.due_tick <= self.tick;
             let wire = copy.wire.clone();
             if due
@@ -1377,6 +1416,10 @@ impl Transport {
                     self.highest_complete = self.highest_complete.max(copy.sequence);
                 }
             } else {
+                // Counted once however many opportunities it waits.
+                if due && !std::mem::replace(&mut copy.delayed, true) {
+                    self.stats.frames_delayed += 1;
+                }
                 waiting.push_back(copy);
             }
         }

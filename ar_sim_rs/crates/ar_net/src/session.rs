@@ -39,6 +39,7 @@
 //!
 //! Every time is nanoseconds on the caller's monotonic clock, named `t_ns`.
 
+mod admission;
 mod succession;
 pub use succession::storage::Startup;
 
@@ -47,8 +48,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use cot_draft::{
-    Barrier, CatchupRequest, Draft, ItemId, JoinRequest, MarkerDelete, Phase, SessionRecord,
-    AR_EXTENSION_ID,
+    answer, Barrier, CatchupRequest, Draft, ItemId, JoinRequest, MarkerDelete, Phase,
+    SessionRecord, AR_EXTENSION_ID,
 };
 
 use crate::api::{
@@ -74,6 +75,10 @@ pub mod kind {
     pub const CATCHUP_REQUEST: i32 = 13;
     /// A marker delete; kept as the marker's tombstone.
     pub const DELETE: i32 = 14;
+    /// The leader's or writer's answer to a join request it will not grant now.
+    pub const ANSWER: i32 = 16;
+    /// A lobby member's report of how many members it hears.
+    pub const HEARING: i32 = 17;
     /// Automatic succession and quorum-confirmed session revisions.
     pub const AUTHORITY: i32 = 15;
 }
@@ -308,8 +313,20 @@ pub struct Session {
     // The lobby, and the cell session it starts.
     /// Lobby: how many members each member says it hears, by roster index.
     hears: BTreeMap<i32, u32>,
-    /// Lobby: the members whose summaries this device has heard.
-    lobby_heard: BTreeSet<i32>,
+    /// Lobby: when this device last heard each member's summary.
+    lobby_heard: BTreeMap<i32, u64>,
+    /// Lobby, party leader: when each member's hearing report at this epoch arrived, the
+    /// rule for calling the lobby ready, and when the roster last changed.
+    hearing_at: BTreeMap<i32, u64>,
+    start_rule: crate::api::StartRule,
+    lobby_changed_ns: u64,
+    next_hearing_ns: u64,
+    /// When each candidate was last told why it waits; why this candidate waits; and the
+    /// count of indices left last told to the application.
+    answered: BTreeMap<String, u64>,
+    join_wait: Option<crate::api::JoinWait>,
+    told_indices: usize,
+    record_bytes: usize,
     /// Lobby: this member heard the cell session under way, so it missed the start record
     /// and asks for it.
     missed_start: bool,
@@ -760,6 +777,14 @@ impl Session {
         let epoch = self.epoch;
         self.indications
             .push(Indication::RosterChanged { epoch, roster });
+        // A report counted the members of the roster before this one.
+        self.hears.clear();
+        self.hearing_at.clear();
+        self.lobby_changed_ns = self.clock_ns;
+        if self.index().is_some() {
+            self.join_wait = None;
+        }
+        self.tell_indices();
     }
 
     // ------------------------------------------------------------------------- the leader
@@ -770,6 +795,7 @@ impl Session {
         let present = self.present_mask().count_ones();
         let (revision, epoch) = (self.revision as i64, i64::from(self.epoch));
         self.note("record_sent", revision, epoch, i64::from(present));
+        self.record_bytes = 0;
         let record = Draft::Record(SessionRecord {
             session: self.config.session,
             leader: self.config.uid.clone(),
@@ -785,7 +811,15 @@ impl Session {
             cells: start.map_or(0, |(_, cells)| cells),
             time_us: self.utc(t_ns),
         });
-        Outgoing::new(&record, Class::Urgent, kind::RECORD, revision)
+        let frame = Outgoing::new(&record, Class::Urgent, kind::RECORD, revision);
+        self.record_bytes = frame.wire.len();
+        frame
+    }
+
+    /// The size of the last session record this device sent, in bytes; 0 before the first.
+    /// A host paces its admissions by it (`Transport::pacing`).
+    pub fn record_bytes(&self) -> usize {
+        self.record_bytes
     }
 
     /// The leader changed who is present: a new revision and epoch, sent urgently and told to
@@ -832,6 +866,9 @@ impl Session {
         let (true, Some(candidate)) = (capable, parse_uid(&request.candidate)) else {
             self.counters.refused_joins += 1;
             self.note("refused_join", if capable { 4 } else { 1 }, 0, 0);
+            if !capable && parse_uid(&request.candidate).is_some() {
+                self.answer_join(&request.candidate, answer::INCAPABLE, 0, t_ns, out);
+            }
             return;
         };
         let candidate_uid = if self.succession.is_some() {
@@ -881,16 +918,31 @@ impl Session {
             AdmissionPolicy::Closed => false,
         };
         if !admit {
-            if policy == AdmissionPolicy::Sponsored && self.pending_joins.insert(candidate_uid) {
+            // Tell the candidate why it waits: the policy is closed, or it needs a sponsor.
+            let sponsored = policy == AdmissionPolicy::Sponsored;
+            let reason = if sponsored {
+                answer::NEEDS_SPONSOR
+            } else {
+                answer::CLOSED
+            };
+            self.answer_join(&candidate_uid, reason, 0, t_ns, out);
+            if sponsored && self.pending_joins.insert(candidate_uid) {
                 let candidate = Uid(candidate);
                 self.indications.push(Indication::JoinRequest { candidate });
             }
             return;
         }
-        // One record change at a time, and never past the capacity; the candidate asks
-        // again each second, so a request that finds the writer busy is not lost.
-        let room = self.present_mask().count_ones() < self.config.capacity;
-        if room && !self.authority_pending() {
+        // Never past the capacity, and never past the indices a session can issue.
+        let (present, capacity) = (self.present_mask().count_ones(), self.config.capacity);
+        if present >= capacity {
+            return self.answer_join(&candidate_uid, answer::ROSTER_FULL, capacity, t_ns, out);
+        }
+        if known.is_none() && self.roster.len() >= admission::INDICES {
+            return self.answer_join(&candidate_uid, answer::INDICES_SPENT, 0, t_ns, out);
+        }
+        // One record change at a time; the candidate asks again each second, so a
+        // request that finds the writer busy is not lost.
+        if !self.authority_pending() {
             let index = known.unwrap_or(self.roster.len());
             let _ = self.queue_admission(candidate, index, t_ns, out);
         }
@@ -981,6 +1033,16 @@ impl Session {
                 self.present_mask().count_ones(),
                 self.config.capacity
             );
+            let capacity = self.config.capacity;
+            self.answer_join(&uid, answer::ROSTER_FULL, capacity, t_ns, out);
+            return Err(self.refuse(call, Refusal::RosterFull, why));
+        }
+        if known.is_none() && self.roster.len() >= admission::INDICES {
+            let why = "the roster has issued all 64 indices. An index is never reused, so a \
+                       session admits at most 64 distinct devices over its life; start a \
+                       new session"
+                .to_string();
+            self.answer_join(&uid, answer::INDICES_SPENT, 0, t_ns, out);
             return Err(self.refuse(call, Refusal::RosterFull, why));
         }
         if self.succession.is_some() {
@@ -1156,6 +1218,8 @@ impl Session {
             Draft::Barrier(barrier) => self.on_barrier(barrier, t_ns),
             Draft::CatchupRequest(request) => self.on_catchup_request(request, t_ns),
             Draft::Delete(delete) => self.apply_delete(&delete, wire),
+            Draft::Answer(answer) => self.on_answer(answer),
+            Draft::Hearing(report) => self.on_hearing_report(report, t_ns),
         }
     }
 
@@ -1276,6 +1340,7 @@ impl Session {
         self.pending_joins.clear();
         self.record_resent.clear();
         self.hears.clear();
+        self.hearing_at.clear();
         self.lobby_heard.clear();
         self.last_heard.clear();
         self.quiet_since = None;
@@ -1372,7 +1437,7 @@ impl Session {
             self.heard_at_epoch.insert(sender);
         }
         if self.phase == Phase::Lobby {
-            self.lobby_heard.insert(sender);
+            self.lobby_heard.insert(sender, self.clock_ns);
         }
     }
 
@@ -1447,6 +1512,7 @@ impl Session {
             );
             return Err(self.refuse(call, Refusal::Capability, why));
         }
+        self.explain_start(t_ns);
         self.revision += 1;
         if profile == Profile::SingleGroup {
             self.phase = Phase::Match;
@@ -1467,7 +1533,7 @@ impl Session {
                 return Err(self.refuse(call, Refusal::Capability, why));
             };
             let hears = match Some(index as i32) == self.my_index {
-                true => self.lobby_heard.len() as u32,
+                true => self.hearing(t_ns),
                 false => self.hears.get(&(index as i32)).copied().unwrap_or(0),
             };
             seats.push((std::cmp::Reverse(hears), uid));
@@ -1825,6 +1891,7 @@ impl Session {
         }
         self.close_tick(t_ns);
         self.sponsor_tick(t_ns, out);
+        self.hearing_tick(t_ns, out);
         if self.missed_start && t_ns >= self.next_join_ns {
             // Asking to join again is how a present member says it lacks the record.
             out.push(self.join_out(None, t_ns));
@@ -1914,8 +1981,13 @@ impl Session {
     fn join_tick(&mut self, t_ns: u64, out: &mut Vec<Outgoing>) {
         out.push(self.join_out(None, t_ns));
         let waited = t_ns - *self.first_join_ns.get_or_insert(t_ns);
-        if waited > LEADER_ABSENT_NS && waited % LEADER_ABSENT_NS < JOIN_RETRY_NS {
+        if waited >= LEADER_ABSENT_NS && waited % LEADER_ABSENT_NS < JOIN_RETRY_NS {
             self.note("leader_absent", (waited / 1_000_000) as i64, 0, 0);
+            // Only when nobody has said why: an answer is a better reason than silence.
+            if self.join_wait.is_none() {
+                let waited_ms = (waited / 1_000_000) as u32;
+                self.join_waits(crate::api::JoinWait::NoAnswer { waited_ms });
+            }
         }
         self.note("join_sent", 0, 0, 0);
         self.next_join_ns = t_ns + JOIN_RETRY_NS;

@@ -294,6 +294,13 @@ fn inputs_lock_again_for_a_newcomer_a_leaver_and_a_closed_session() {
     net.run(9);
     // A member that leaves loses every capability and is told so.
     let seat = net.devices[3].index().unwrap();
+    let mine = |(from, wire): &(usize, Vec<u8>)| (*from == 3).then(|| wire.clone());
+    let mut old_frames: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..12 {
+        net.step(&|_, _| true);
+        old_frames.extend(net.air.iter().filter_map(mine));
+    }
+    assert!(!old_frames.is_empty());
     let mut before = Vec::new();
     let now = net.now();
     net.devices[0].take_deliveries(now, &mut before);
@@ -318,6 +325,12 @@ fn inputs_lock_again_for_a_newcomer_a_leaver_and_a_closed_session() {
     );
     assert_ne!(its_pose.seating, 0, "a cell start reseated the members");
     net.run(9);
+    // A frame the old identity sent before it left, heard late, is from no member now.
+    let (before_count, now) = (net.devices[0].stats.not_member, net.now());
+    for wire in &old_frames {
+        net.devices[0].heard(wire, now);
+    }
+    assert!(net.devices[0].stats.not_member > before_count);
     let mut after = Vec::new();
     let now = net.now();
     net.devices[0].take_deliveries(now, &mut after);
@@ -347,4 +360,68 @@ fn inputs_lock_again_for_a_newcomer_a_leaver_and_a_closed_session() {
     }
     let events: u64 = net.devices.iter().map(|d| d.stats.events_created).sum();
     assert_eq!(events, 1, "only the newcomer's one input was ever created");
+}
+
+#[test]
+fn the_party_leader_sees_who_hears_whom_and_what_an_admission_costs() {
+    let mut net = Net::new(6);
+    net.run(450);
+    // Every member reports, once a second, how many members it hears; the reports reach
+    // the party leader over the air and are charged like any frame.
+    let status = |net: &Net| {
+        let session = net.devices[0].session().unwrap();
+        session.lobby_status(net.now()).unwrap()
+    };
+    let all = status(&net);
+    assert_eq!((all.members, all.reported, all.heard_enough), (6, 6, 6));
+    assert_eq!((all.needed, all.least_heard), (5, Some(5)));
+    assert!(all.ready && !all.fallback);
+    assert!(all.oldest_report_ns.is_some_and(|age| age < 1_200_000_000));
+    // Nobody else sees a lobby status: the start is the party leader's.
+    assert!(net.devices[3]
+        .session()
+        .unwrap()
+        .lobby_status(net.now())
+        .is_none());
+
+    // Device 5 goes deaf to everyone but the party leader.
+    for _ in 0..450 {
+        net.step(&|from, to| !(to == 5 && from != 0));
+    }
+    let deaf = status(&net);
+    assert_eq!(
+        (deaf.reported, deaf.heard_enough, deaf.least_heard),
+        (6, 5, Some(1))
+    );
+    // The rule is not met, so the lobby is ready only by its timeout, and says so.
+    assert!(deaf.ready && deaf.fallback);
+
+    // What one more admission costs, and that the counts of delay are told apart.
+    let now = net.now();
+    let pacing = net.devices[0].pacing(now);
+    assert!(
+        pacing.record_bits > 3 * 8 * 200,
+        "three copies of a roster record"
+    );
+    assert!(pacing.free_bits <= 200_000 && pacing.admit_wait_ns == 0);
+    assert!(pacing.frames_delayed <= pacing.deferrals);
+
+    // The start goes ahead, as the party leader may, and the library says what it lacked.
+    let started = net.devices[0]
+        .session_call(|s, out| s.start_match(Profile::Cell, AdmissionPolicy::Open, now, out));
+    assert_eq!(started, Some(Ok(())));
+    let said = net.devices[0].take_diagnostics();
+    let coverage: Vec<_> = said.iter().filter(|d| d.what == "start_coverage").collect();
+    assert_eq!(coverage.len(), 1, "{said:?}");
+    assert!(
+        coverage[0].message.contains("started by the fallback"),
+        "{coverage:?}"
+    );
+    // The member that hears least takes the last seat.
+    net.run(18);
+    assert_eq!(net.devices[5].index(), Some(5));
+    assert_eq!(
+        net.devices[0].session().unwrap().roster_index(0xb5),
+        Some(5)
+    );
 }

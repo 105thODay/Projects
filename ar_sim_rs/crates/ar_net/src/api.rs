@@ -285,6 +285,99 @@ impl Capabilities {
     }
 }
 
+/// The three counts behind an admission (HICD 4.17). A session issues at most 64 roster
+/// indices in its life and never reuses one, so a session can be far from full and still
+/// closed to every new device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seats {
+    /// Members present now, and the most that may be.
+    pub present: u32,
+    pub capacity: u32,
+    /// Roster indices issued so far, to members present and departed, and those left.
+    pub issued: u32,
+    pub indices_left: u32,
+    /// Departed members that could return now, and devices never seen that could join.
+    pub open_to_returning: u32,
+    pub open_to_new: u32,
+}
+
+/// Why a candidate is not admitted yet, as the leader or writer told it (HICD 4.17). The
+/// candidate keeps asking once a second; whether to go on waiting is the application's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinWait {
+    /// Every seat the capacity allows is taken. A departure frees one.
+    RosterFull { capacity: u32 },
+    /// The session has issued all 64 indices. Only a returning member can enter it now:
+    /// start or find another session.
+    IndicesSpent,
+    /// The admission policy is closed: returning members only.
+    Closed,
+    /// The policy is sponsored and no present member has vouched yet: ask one to.
+    NeedsSponsor,
+    /// This device does not advertise TAK version 1 with the extension.
+    Incapable,
+    /// Nobody has answered for this long: out of range, another session, or no writer.
+    NoAnswer { waited_ms: u32 },
+}
+
+/// How a party leader's device judges a lobby ready to start (HICD 4.12). Proposed values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StartRule {
+    /// The share of the other members each member must report hearing, 0 to 1.
+    pub coverage: f32,
+    /// How long after the roster last changed the reports are watched before they count.
+    pub observe_ns: u64,
+    /// After this long the lobby is called ready whatever was reported: the fallback.
+    pub timeout_ns: u64,
+}
+
+impl Default for StartRule {
+    fn default() -> Self {
+        StartRule {
+            coverage: 1.0,
+            observe_ns: 1_000_000_000,
+            timeout_ns: 5_000_000_000,
+        }
+    }
+}
+
+/// A lobby's hearing coverage at the current roster epoch (HICD 4.12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LobbyStatus {
+    pub members: u32,
+    /// Members with a current report, the party leader's own count included.
+    pub reported: u32,
+    /// Members that report hearing at least `needed` others.
+    pub heard_enough: u32,
+    pub needed: u32,
+    /// The lowest count any member reported.
+    pub least_heard: Option<u32>,
+    /// The age of the oldest report held.
+    pub oldest_report_ns: Option<u64>,
+    /// Since the roster last changed.
+    pub waited_ns: u64,
+    /// The start rule is met, by the reports or, if `fallback`, by its timeout alone.
+    pub ready: bool,
+    pub fallback: bool,
+}
+
+/// What stands between now and sending a roster or start record (HICD 4.12): a host paces
+/// its admissions by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pacing {
+    /// Bits of the rolling second still unspent.
+    pub free_bits: u64,
+    /// One roster record with all its copies, charged as sent, in bits; 0 before the first.
+    pub record_bits: u64,
+    /// Urgent copies waiting, in bits.
+    pub queued_bits: u64,
+    /// How long until one more record's copies fit beside what is queued; 0 means now.
+    pub admit_wait_ns: u64,
+    /// Frames the ledger made wait at least once, and the times it refused one.
+    pub frames_delayed: u64,
+    pub deferrals: u64,
+}
+
 /// The writer's office as one device sees it (HICD 4.16). `local_writer` is that device's
 /// own belief and proves nothing: during a handover two devices can hold it at once, in
 /// different terms, until the old writer learns of the election. Judge a change by its
@@ -447,6 +540,12 @@ pub enum Indication {
     SessionCountdown { seconds_left: u32 },
     /// All members: a new writer was confirmed in automatic mode. Manual D-06 stays open.
     LeadershipChanged { leader: Uid },
+    /// Candidate: why it is not admitted yet, told when the reason changes. Proposed
+    /// (HICD 4.17). Built.
+    JoinWaiting(JoinWait),
+    /// All members: few roster indices remain; raised at eight and at each one after.
+    /// Proposed (HICD 4.17). Built.
+    RosterIndicesLow { left: u32 },
     /// The requester: its marker request was decided, or its outcome became unknown.
     /// Proposed (HICD 4.16). Built.
     RequestOutcome {
@@ -483,6 +582,8 @@ impl Indication {
             Indication::JoinReady => "on_join_ready",
             Indication::CapabilitiesChanged { .. } => "on_capabilities_changed",
             Indication::RequestOutcome { .. } => "on_request_outcome",
+            Indication::JoinWaiting(_) => "on_join_waiting",
+            Indication::RosterIndicesLow { .. } => "on_roster_indices_low",
             Indication::MarkersReady => "on_markers_ready",
             Indication::RosterChanged { .. } => "on_roster_changed",
             Indication::MemberFreshness { .. } => "on_member_freshness",

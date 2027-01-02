@@ -380,6 +380,7 @@ impl Session {
             "uid": self.config.uid,
             "leader_uid": self.leader_uid,
             "writer_term": self.writer_term(),
+            "voter_mask":self.voter_mask(),
             "authority_pending": self.authority_pending(),
             "durable": self.store.is_some(),
             "authority_writes": self.authority_writes(),

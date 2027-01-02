@@ -248,6 +248,7 @@ fn brief_cut_does_not_start_an_election_and_stale_heartbeat_does_not_defer_one()
     net.run(&ids, 400);
     assert!(net.peers.iter().all(|p| p.writer_term() == Some(64)));
     let old = Draft::Authority(Authority {
+        cells: 0,
         session: SESSION,
         sender: 0,
         revision: 1,
@@ -342,6 +343,7 @@ fn invalid_rosters_replayed_legacy_records_and_bad_vote_masks_are_ignored() {
         (SESSION, 999, 7),
     ] {
         let value = Decision {
+            seats: 31,
             term: 130,
             epoch: 1,
             closed: false,
@@ -349,6 +351,7 @@ fn invalid_rosters_replayed_legacy_records_and_bad_vote_masks_are_ignored() {
             roster: (0..6).collect(),
         };
         let m = Authority {
+            cells: 0,
             session,
             sender,
             revision: 2,
@@ -448,4 +451,260 @@ fn sole_intersecting_voter_recovers_chosen_edit_then_elects_writer() {
     assert_eq!(net.peers[1].summary()["revision"], 3);
     drop(net);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+mod replacement {
+    use super::*;
+    use ar_net::session::Startup;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Fleet {
+        net: Net,
+        root: PathBuf,
+        initial: Vec<Uid>,
+        cells: u8,
+    }
+    impl Drop for Fleet {
+        fn drop(&mut self) {
+            self.net.peers.clear();
+            std::fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+    impl Fleet {
+        fn open(&self, i: usize, mode: Startup) -> Session {
+            Session::rotating_succession(
+                config(i),
+                0,
+                &self.initial,
+                self.net.now,
+                self.root.join(i.to_string()),
+                mode,
+                self.cells,
+            )
+            .unwrap()
+        }
+        fn new(n: usize) -> Self {
+            static ID: AtomicUsize = AtomicUsize::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "ar-change-{}-{}",
+                std::process::id(),
+                ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let mut f = Self {
+                net: Net::new(n),
+                root,
+                initial: (0..n as u32).map(Uid).collect(),
+                cells: (n / 8) as u8,
+            };
+            for i in 0..n {
+                f.net.peers[i] = f.open(i, Startup::Create);
+            }
+            f
+        }
+        fn reboot(&mut self, i: usize) {
+            drop(std::mem::take(&mut self.net.peers[i]));
+            self.net.peers[i] = self.open(i, Startup::Resume);
+        }
+        fn check(&self, ids: &[usize], mask: u64, rev: u64) {
+            for &i in ids {
+                let p = &self.net.peers[i];
+                assert_eq!(
+                    p.voter_mask(),
+                    Some(mask),
+                    "peer {i} at {} ms",
+                    self.net.now / MS
+                );
+                assert_eq!(p.summary()["revision"], rev, "peer {i}");
+                assert_eq!(p.index(), Some(i as i32));
+                assert_eq!(p.epoch(), 1);
+                assert!(p.storage_error().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn old_minority_of_two_cannot_promote_the_other_fifty_nine() {
+        let mut f = Fleet::new(64);
+        let ids: Vec<_> = (0..64).collect();
+        f.net.run(&ids, 1100);
+        f.net.close(0);
+        // Put the incumbent on the 61-peer side with just voter 1.
+        let minority = |i| !(2..=4).contains(&i);
+        for _ in 0..300 {
+            f.net.step(&ids, &|i, j, _| minority(i) == minority(j));
+        }
+        let large: Vec<_> = ids.iter().copied().filter(|i| minority(*i)).collect();
+        f.check(&large, 31, 1);
+        let small = &[2, 3, 4];
+        f.check(small, 31, 2);
+        assert!(f.net.peers[2].is_leader());
+        f.net.run(&ids, 1500);
+        f.check(&ids, 31, 2);
+        assert!(f.net.peers.iter().all(|p| p.leader() == Some(Uid(2))));
+    }
+
+    #[test]
+    fn three_lost_at_once_stall_even_when_all_alternates_are_present() {
+        let mut f = Fleet::new(8);
+        let ids = [0, 1, 5, 6, 7];
+        f.net.run(&ids, 2500);
+        f.net.close(0);
+        f.net.run(&ids, 1500);
+        f.check(&ids, 31, 1);
+        f.net.run(&[0, 1, 2, 5, 6, 7], 1200);
+        assert_eq!(f.net.peers[0].state, State::Closed);
+    }
+
+    #[test]
+    fn two_replacements_survive_stale_packets_cold_boot_and_third_loss() {
+        let mut f = Fleet::new(8);
+        let all = [0, 1, 2, 3, 4, 5, 6, 7];
+        let first = [0, 1, 2, 3, 5, 6, 7];
+        let second = [0, 1, 2, 5, 6, 7];
+        f.net.run(&all, 1200);
+        f.net.run(&first, 350);
+        let mut stale = Vec::new();
+        for _ in 0..50 {
+            f.net.step(&first, &|_, _, _| true);
+            stale.extend(f.net.queue.iter().map(|(_, m)| m.wire.clone()));
+        }
+        assert!(stale.iter().any(|w| matches!(
+            cot_draft::decode(w),
+            Ok(Draft::Authority(Authority {
+                action: Action::Commit { .. },
+                ..
+            }))
+        )));
+        f.check(&first, 47, 2);
+        f.net.run(&second, 1400);
+        f.check(&second, 103, 3);
+        f.net.queue.clear();
+        for i in all {
+            f.reboot(i);
+        }
+        f.net.run(&all, 600);
+        f.check(&all, 103, 3);
+        for w in stale {
+            for p in &mut f.net.peers {
+                p.on_draft(cot_draft::decode(&w).unwrap(), &w, f.net.now, &mut vec![]);
+            }
+        }
+        // Retired 3 and 4 must not rescue an incumbent with only two current votes.
+        let retired = [0, 1, 3, 4, 7];
+        f.net.close(0);
+        f.net.run(&retired, 900);
+        f.check(&retired, 103, 3);
+        // Voters 0,5,6 are sufficient even with original seats 2,3,4 offline.
+        let live = [0, 1, 5, 6, 7];
+        f.net.run(&live, 1400);
+        assert!(live.iter().all(|&i| f.net.peers[i].state == State::Closed));
+    }
+
+    #[test]
+    fn whole_cell_outage_and_brief_silence_do_not_move_seats() {
+        let mut f = Fleet::new(64);
+        let all: Vec<_> = (0..64).collect();
+        let cut: Vec<_> = (0..64).filter(|i| i % 8 != 4).collect();
+        f.net.run(&all, 1200);
+        f.net.run(&cut, 2000);
+        f.check(&cut, 31, 1);
+        f.net.run(&all, 500);
+        let mut ids = all.clone();
+        ids.remove(4);
+        f.net.run(&ids, 390);
+        f.net.run(&all, 900);
+        f.check(&all, 31, 1);
+        ids.retain(|i| *i != 12);
+        f.net.run(&ids, 1300);
+        f.check(&ids, 15 | (1 << 20), 2);
+    }
+
+    #[test]
+    fn writer_crash_during_staging_or_after_acceptance_recovers_one_history() {
+        for hidden in [false, true] {
+            let mut f = Fleet::new(8);
+            let first = [0, 1, 2, 3, 5, 6, 7];
+            for _ in 0..130 {
+                f.net.step(&first, &|_, _, m| {
+                    !matches!(
+                        m,
+                        Draft::Authority(Authority {
+                            action: Action::Accepted,
+                            ..
+                        })
+                    ) && (hidden
+                        || !matches!(
+                            m,
+                            Draft::Authority(Authority {
+                                action: Action::Installed,
+                                ..
+                            })
+                        ))
+                });
+            }
+            f.check(&first, 31, 1);
+            f.net.queue.clear();
+            // Remove the coordinator and reboot the remaining voters and alternate.
+            let remaining = [1, 2, 3, 5, 6, 7];
+            for i in remaining {
+                f.reboot(i);
+            }
+            f.net.run(&remaining, 3000);
+            for i in remaining {
+                let p = &f.net.peers[i];
+                assert_eq!(p.leader(), Some(Uid(1)));
+                assert_eq!(p.summary()["revision"], 4);
+                assert_eq!(p.voter_mask(), Some(110));
+            }
+            f.reboot(0);
+            f.net.run(&first, 900);
+            f.check(&first, 110, 4);
+            assert!(!f.net.peers[0].is_leader());
+        }
+    }
+
+    #[test]
+    fn unreachable_first_alternate_does_not_starve_the_next_one() {
+        let mut f = Fleet::new(8);
+        let ids = [0, 1, 2, 3, 5, 6, 7];
+        // Peer 5's presence arrives, but all its installation replies are lost.
+        for _ in 0..360 {
+            f.net.step(&ids, &|sender, _, m| {
+                !(sender == 5
+                    && matches!(
+                        m,
+                        Draft::Authority(Authority {
+                            action: Action::Installed,
+                            ..
+                        })
+                    ))
+            });
+        }
+        f.check(&ids, 79, 2);
+        f.reboot(5);
+        assert_eq!(f.net.peers[5].voter_mask(), Some(79));
+    }
+
+    #[test]
+    fn delayed_presence_cannot_displace_a_voter_sending_current_summaries() {
+        let mut f = Fleet::new(8);
+        let ids = [0, 1, 2, 3, 4, 5, 6, 7];
+        for _ in 0..300 {
+            f.net.peers[0].on_summary_at(4, 1, f.net.now);
+            f.net.step(&ids, &|i, _, m| {
+                !(i == 4
+                    && matches!(
+                        m,
+                        Draft::Authority(Authority {
+                            action: Action::Present,
+                            ..
+                        })
+                    ))
+            });
+        }
+        f.check(&ids, 31, 1);
+    }
 }

@@ -1,11 +1,13 @@
 //! Experimental session authority extension. Identities are roster UIDs, except
-//! for the five-bit voter mask and the low six bits of a ballot (stable roster index).
+//! for the roster-index voter mask and the low six bits of a ballot (stable roster index).
 use super::{element, number, tak, DecodeError, Envelope};
 
 /// One complete session record, independent of the ballot that carries it forward.
 /// The low six bits of the writer term identify the writer. Membership has its own epoch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decision {
+    /// Exactly five stable roster indices. The fixed protocol always uses 0..5.
+    pub seats: u64,
     pub term: u64,
     pub epoch: u32,
     pub closed: bool,
@@ -22,13 +24,19 @@ pub enum Action {
     Promise(Option<(u64, Decision)>),
     Accept(Decision),
     Accepted,
-    Commit { voters: u8, value: Decision },
+    Commit { voters: u64, value: Decision },
     Sync,
+    Present,
+    Install(Decision),
+    Installed,
 }
 
 /// Revision is the slot being voted on, or the committed revision for heartbeats and sync.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Authority {
+    /// Zero selects the original fixed protocol. Otherwise index modulo cells
+    /// identifies a member's cell in the guarded replacement experiment.
+    pub cells: u8,
     pub session: u32,
     pub sender: u32,
     pub revision: u64,
@@ -44,8 +52,13 @@ impl Decision {
             .iter()
             .map(|id| format!("{id:08x}"))
             .collect::<String>();
+        let suffix = if self.seats == 31 {
+            String::new()
+        } else {
+            format!(",{}", self.seats)
+        };
         format!(
-            "{},{},{},{},{}",
+            "{},{},{},{},{}{suffix}",
             self.term,
             self.epoch,
             u8::from(self.closed),
@@ -65,7 +78,14 @@ impl Decision {
             _ => return Err(invalid()),
         };
         let departed = number(next()?, "departure mask")?;
-        let ids = next()?;
+        let tail = next()?;
+        let (ids, seats) = match tail.split_once(',') {
+            Some((ids, mask)) => (ids, number::<u64>(mask, "seat mask")?),
+            None => (tail, 31),
+        };
+        if seats.count_ones() != 5 {
+            return Err(invalid());
+        }
         if !(40..=512).contains(&ids.len())
             || ids.len() % 8 != 0
             || !ids.bytes().all(|c| c.is_ascii_hexdigit())
@@ -77,6 +97,7 @@ impl Decision {
             .map(|i| super::hex8(&ids[i..i + 8], "roster UID"))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
+            seats,
             term,
             epoch,
             closed,
@@ -103,6 +124,9 @@ impl Action {
             Self::Accepted => "k".into(),
             Self::Commit { voters, value } => format!("c:{voters}:{}", value.detail()),
             Self::Sync => "q".into(),
+            Self::Installed => "j".into(),
+            Self::Install(d) => format!("n:{}", d.detail()),
+            Self::Present => "i".into(),
         }
     }
 
@@ -114,10 +138,13 @@ impl Action {
             "v" => Ok(Self::Promise(None)),
             "k" => Ok(Self::Accepted),
             "q" => Ok(Self::Sync),
+            "j" => Ok(Self::Installed),
+            "i" => Ok(Self::Present),
             _ => {
                 let (kind, tail) = text.split_once(':').ok_or_else(invalid)?;
                 match kind {
                     "h" => Ok(Self::Heartbeat(number(tail, "heartbeat serial")?)),
+                    "n" => Ok(Self::Install(Decision::parse(tail)?)),
                     "a" => Ok(Self::Accept(Decision::parse(tail)?)),
                     "v" | "c" => {
                         let (n, d) = tail.split_once(':').ok_or_else(invalid)?;
@@ -139,22 +166,27 @@ impl Action {
 }
 
 pub(super) fn encode(m: &Authority) -> Vec<u8> {
+    let mut fields = vec![
+        ("s", format!("{:08x}", m.session)),
+        ("sd", format!("{:08x}", m.sender)),
+        ("r", m.revision.to_string()),
+        ("b", m.ballot.to_string()),
+        ("a", m.action.detail()),
+    ];
+    if m.cells != 0 {
+        fields.push(("cells", m.cells.to_string()));
+    }
     tak(Envelope {
-        kind: "t-x-ar-v",
+        kind: if m.cells == 0 {
+            "t-x-ar-v"
+        } else {
+            "t-x-ar-v2"
+        },
         uid: format!("{:08x}.v.{:08x}", m.session, m.sender),
         time_us: m.time_us,
         stale_us: m.time_us.saturating_add(1_000_000),
         how: "m-g",
-        xml: element(
-            "arv",
-            &[
-                ("s", format!("{:08x}", m.session)),
-                ("sd", format!("{:08x}", m.sender)),
-                ("r", m.revision.to_string()),
-                ("b", m.ballot.to_string()),
-                ("a", m.action.detail()),
-            ],
-        ),
+        xml: element("arv", &fields),
         callsign: None,
         platform: None,
     })
@@ -167,6 +199,7 @@ mod tests {
     #[test]
     fn authority_roundtrips_with_full_roster() {
         let d = Decision {
+            seats: (1 << 63) | 15,
             term: 129,
             epoch: 2,
             closed: false,
@@ -183,12 +216,16 @@ mod tests {
             Action::Accept(d.clone()),
             Action::Accepted,
             Action::Commit {
-                voters: 14,
+                voters: (1 << 63) | 6,
                 value: d.clone(),
             },
             Action::Sync,
+            Action::Present,
+            Action::Install(d.clone()),
+            Action::Installed,
         ] {
             let m = Draft::Authority(Authority {
+                cells: 8,
                 session: 42,
                 sender: 2,
                 revision: 3,

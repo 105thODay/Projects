@@ -1,7 +1,8 @@
 //! One outstanding session revision at a time. The first five immutable roster indices
-//! are the acceptors. Losing a majority stalls edits. Never form a smaller electorate.
+//! are the initial acceptors. Losing a majority stalls edits. Never form a smaller electorate.
 //! All peers in a run must start from the same trusted configuration. A restarted
 //! acceptor must resume its own durable snapshot, never rejoin from empty memory.
+mod replacement;
 pub(super) mod storage;
 use super::*;
 use cot_draft::authority::{Action, Authority, Decision};
@@ -12,13 +13,14 @@ const SILENCE: u64 = 650 * MS;
 const RANK_DELAY: u64 = 120 * MS;
 const POLL_WINDOW: u64 = 240 * MS;
 const DEFER: u64 = 320 * MS;
-const VOTERS: u8 = 0b11111;
+const VOTERS: u64 = 0b11111;
 const QUORUM: u32 = 3;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
     Poll,
     Prepare,
+    Install,
     Accept,
 }
 
@@ -29,14 +31,15 @@ struct Round {
     ballot: u64,
     value: Decision,
     prior: u64,
-    replies: u8,
+    replies: u64,
     started: u64,
     sent: u64,
 }
 
 pub(super) struct Succession {
+    rotation: Option<replacement::Rotation>,
     committed: Decision,
-    history: Vec<(u64, u8, Decision)>,
+    history: Vec<(u64, u64, Decision)>,
     promised: u64,
     accepted: Option<(u64, Decision)>,
     highest: u64,
@@ -73,7 +76,9 @@ impl Succession {
 
     fn new(roster: Vec<u32>, now: u64) -> Self {
         Self {
+            rotation: None,
             committed: Decision {
+                seats: VOTERS,
                 term: 64,
                 epoch: 1,
                 closed: false,
@@ -98,10 +103,14 @@ impl Succession {
         }
     }
 
-    fn valid_commit(&self, ballot: u64, voters: u8, value: &Decision, capacity: u32) -> bool {
-        voters & !VOTERS == 0
-            && voters.count_ones() >= QUORUM
-            && voters as u64 & self.committed.departed == 0
+    fn valid_commit(&self, ballot: u64, voters: u64, value: &Decision, capacity: u32) -> bool {
+        let old = self.committed.seats;
+        let new = value.seats;
+        voters & !(old | new) == 0
+            && (voters & old).count_ones() >= QUORUM
+            && (voters & new).count_ones() >= QUORUM
+            && new & !old & !voters == 0
+            && voters & self.committed.departed == 0
             && self.member(owner(ballot))
             && ballot > self.committed.term
             && self.valid(value, capacity, ballot)
@@ -112,7 +121,7 @@ impl Succession {
     }
 
     fn voter(&self, index: usize) -> bool {
-        index < 5 && self.member(index)
+        self.member(index) && self.committed.seats & (1 << index) != 0
     }
 
     /// Check the exact transition relative to the previous committed slot. An election
@@ -127,6 +136,13 @@ impl Succession {
             return false;
         }
         let same = value.roster == old.roster && value.departed == old.departed;
+        if value.seats != old.seats {
+            return same
+                && !value.closed
+                && value.term == old.term
+                && value.epoch == old.epoch
+                && self.valid_swap(value.seats);
+        }
         if value.term != old.term {
             return same
                 && !value.closed
@@ -215,6 +231,7 @@ impl Session {
 
     fn emit(&self, revision: u64, ballot: u64, action: Action, now: u64, out: &mut Vec<Outgoing>) {
         let frame = Draft::Authority(Authority {
+            cells: self.rotation_cells(),
             session: self.config.session,
             sender: parse_uid(&self.config.uid).unwrap(),
             revision,
@@ -306,11 +323,18 @@ impl Session {
         let action = match r.stage {
             Stage::Poll => Action::Probe,
             Stage::Prepare => Action::Prepare,
+            Stage::Install => Action::Install(r.value.clone()),
             Stage::Accept => Action::Accept(r.value.clone()),
         };
-        self.vote(owner(ballot), ballot, action.clone(), now, out);
-        if self.storage_error.is_none() {
-            self.emit(self.revision + 1, ballot, action, now, out);
+        // The writer may itself be the incoming voter. Its local install
+        // can synchronously advance the round without network loopback.
+        if let Action::Install(d) = action {
+            self.install(owner(ballot), ballot, d, now, out);
+        } else {
+            self.vote(owner(ballot), ballot, action.clone(), now, out);
+            if self.storage_error.is_none() {
+                self.emit(self.revision + 1, ballot, action, now, out);
+            }
         }
     }
 
@@ -392,6 +416,21 @@ impl Session {
         out: &mut Vec<Outgoing>,
     ) {
         let s = self.succession.as_mut().unwrap();
+        if action == Action::Installed {
+            let old = s.committed.seats;
+            if let Some(r) = s.round.as_mut() {
+                if r.ballot == ballot
+                    && r.stage == Stage::Install
+                    && r.value.seats & !old == 1 << sender
+                {
+                    r.stage = Stage::Accept;
+                    r.started = now;
+                    r.replies = 0;
+                    self.send_round(now, out);
+                }
+            }
+            return;
+        }
         if !s.voter(sender) {
             return;
         }
@@ -431,10 +470,17 @@ impl Session {
                 self.note("writer_revalidated", self.revision as i64, 0, 0);
                 return;
             }
+            // A prior old-seat acceptance already attests to installation.
+            // Carry it even if the alternate subsequently became unreachable.
+            Stage::Prepare if r.value.seats != s.committed.seats && r.prior == 0 => Stage::Install,
             Stage::Prepare => Stage::Accept,
+            Stage::Install => unreachable!(),
             Stage::Accept => {
                 let value = r.value.clone();
-                let voters = r.replies;
+                // The new bit records installation before the first Accept,
+                // including when this ballot inherits a prior acceptance.
+                // It never counts as an old vote.
+                let voters = r.replies | (value.seats & !s.committed.seats);
                 if self.commit(ballot, voters, value.clone(), now) {
                     self.emit(
                         self.revision,
@@ -455,7 +501,7 @@ impl Session {
     /// A certificate is a trusted report of distinct acknowledgments, not a signature.
     /// An older accepted value can be chosen in a new ballot. In that case apply the
     /// recovered revision first and run the election in the *next* slot.
-    fn commit(&mut self, ballot: u64, voters: u8, value: Decision, now: u64) -> bool {
+    fn commit(&mut self, ballot: u64, voters: u64, value: Decision, now: u64) -> bool {
         let s = self.succession.as_mut().unwrap();
         if !s.valid_commit(ballot, voters, &value, self.config.capacity) {
             return false;
@@ -480,6 +526,12 @@ impl Session {
         s.accepted = None;
         s.round = None;
         s.retry = None;
+        let swapped = value.seats != old.seats;
+        if swapped {
+            // Before issuing any more edits, revalidate against the new voters.
+            s.recover_writer = leader.0 == me;
+            s.sync_after_restart = true;
+        }
         if changed || value.closed {
             s.recover_writer = changed && learned && !value.closed;
             s.sync_after_restart = s.recover_writer;
@@ -511,6 +563,18 @@ impl Session {
             .filter(|i| value.departed & (1 << i) != 0)
             .collect();
         self.epoch = value.epoch;
+        if swapped {
+            let incoming = (value.seats & !old.seats).trailing_zeros() as usize;
+            if let Some(rot) = &mut s.rotation {
+                rot.activated(incoming, self.my_index == Some(incoming as i32), now);
+            }
+            self.note(
+                "voter_replaced",
+                (old.seats & !value.seats).trailing_zeros() as i64,
+                incoming as i64,
+                self.revision as i64,
+            );
+        }
         if changed {
             self.pending_joins.clear();
             self.record_resent.clear();
@@ -578,6 +642,8 @@ impl Session {
         if !s.member(me) {
             return;
         }
+        self.presence_tick(me, now, out);
+        let s = self.succession.as_mut().unwrap();
         if s.sync_after_restart && now >= s.next_sync {
             s.next_sync = now.saturating_add(HEARTBEAT);
             self.emit(self.revision, 0, Action::Sync, now, out);
@@ -602,10 +668,15 @@ impl Session {
                 SILENCE
             };
             if elapsed >= timeout {
-                if self.config.leader {
-                    // Keep the slot occupied until closure, a different commit, or
-                    // step-down. A fresh prepare may recover a higher accepted value.
+                // An unacknowledged first install never reached Accept. Allow
+                // another alternate. Otherwise preserve the unresolved request.
+                if self.config.leader && r.stage != Stage::Install {
                     s.retry = Some(r.value.clone());
+                } else if r.stage == Stage::Install {
+                    let incoming = (r.value.seats & !s.committed.seats).trailing_zeros();
+                    if let Some(rot) = s.rotation.as_mut() {
+                        rot.back_off(incoming as usize, now);
+                    }
                 }
                 s.round = None;
                 s.defer_until = now.saturating_add(DEFER);
@@ -626,10 +697,13 @@ impl Session {
                 let _ = self.begin_round(Some(value), now, out);
             } else {
                 self.flush_drops(now, out);
+                if !self.authority_pending() && self.is_leader() {
+                    self.replace_missing(me, now, out);
+                }
             }
             return;
         }
-        if !eligible || self.config.leader || now < s.defer_until {
+        if !eligible || self.config.leader || now < s.defer_until || !s.reachable_majority(now) {
             return;
         }
         // The founder ranks last. The current writer is excluded. Never reassign indices.
@@ -644,6 +718,9 @@ impl Session {
     }
 
     pub(super) fn on_authority(&mut self, m: Authority, now: u64, out: &mut Vec<Outgoing>) {
+        if m.cells != self.rotation_cells() {
+            return;
+        }
         let Some(s) = self.succession.as_mut() else {
             return;
         };
@@ -655,14 +732,15 @@ impl Session {
         // Reply to its older heartbeat or poll even after closure, when no new heartbeat
         // would otherwise advertise the missing revision.
         let seen = match m.action {
-            Action::Sync | Action::Heartbeat(_) => Some(m.revision),
+            Action::Sync | Action::Present | Action::Heartbeat(_) => Some(m.revision),
             Action::Probe | Action::Prepare => m.revision.checked_sub(1),
             _ => None,
         };
         if let Some(seen) = seen.filter(|&rev| rev < self.revision && rev >= 1) {
             // Replay exactly the missing revision. Even a closed peer may repair the
             // terminal record. Only voters and the current writer relay history.
-            if now >= s.next_replay && (self.config.leader || self.my_index.is_some_and(|i| i < 5))
+            if now >= s.next_replay
+                && (self.config.leader || self.my_index.is_some_and(|i| s.voter(i as usize)))
             {
                 let (b, v, d) = s.history[(seen - 1) as usize].clone();
                 s.next_replay = now.saturating_add(50 * MS);
@@ -695,6 +773,14 @@ impl Session {
             return;
         }
         let Some(sender) = from else { return };
+        if m.action == Action::Present {
+            if m.revision == self.revision && m.ballot == s.committed.term && s.member(sender) {
+                if let Some(rot) = s.rotation.as_mut() {
+                    rot.heard(sender, now);
+                }
+            }
+            return;
+        }
         if let Action::Heartbeat(serial) = m.action {
             if m.revision == self.revision
                 && m.ballot == s.committed.term
@@ -714,9 +800,11 @@ impl Session {
             return;
         }
         if let Action::Commit { voters, value } = m.action {
-            // Only the proposer, a fixed voter or the writer may relay this decision.
+            // After multiple changes a current voter may have been a nonvoter
+            // at this historical slot. Validate its certificate against that slot.
             if !s.member(sender)
-                || (sender != owner(m.ballot)
+                || (s.rotation.is_none()
+                    && sender != owner(m.ballot)
                     && !s.voter(sender)
                     && sender != owner(s.committed.term))
             {
@@ -729,10 +817,11 @@ impl Session {
             return;
         }
         match m.action {
+            Action::Install(d) => self.install(sender, m.ballot, d, now, out),
             Action::Probe | Action::Prepare | Action::Accept(_) => {
                 self.vote(sender, m.ballot, m.action, now, out);
             }
-            Action::Promise(_) | Action::Support | Action::Accepted => {
+            Action::Promise(_) | Action::Support | Action::Accepted | Action::Installed => {
                 self.reply(sender, m.ballot, m.action, now, out);
             }
             _ => {}

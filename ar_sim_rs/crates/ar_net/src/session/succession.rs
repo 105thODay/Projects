@@ -1009,12 +1009,26 @@ impl Session {
         if index == d.roster.len() {
             if index >= 64 {
                 let why = "the roster has issued all 64 indices. An index is never reused, \
-                           so a session admits at most 64 distinct devices over its life; \
-                           start a new session"
+                           so a session admits at most 64 distinct devices over its life, \
+                           and a newcomer that restarts spends one more; start a new session"
                     .to_string();
                 return Err(self.refuse("admit_join", Refusal::RosterFull, why));
             }
             d.roster.push(uid);
+            // A newcomer that restarts comes back under a new identifier, so the 64
+            // indices go faster than the members do: say so while some remain.
+            let left = 64 - d.roster.len();
+            if left <= 8 {
+                self.advise(
+                    "roster_indices_low",
+                    format!(
+                        "{left} of the session's 64 roster indices remain. An index is \
+                         never reused: every new device takes one, and so does a newcomer \
+                         that restarts. When none remain the session admits only returning \
+                         members; plan a new session"
+                    ),
+                );
+            }
         } else {
             d.departed &= !(1 << index);
         }

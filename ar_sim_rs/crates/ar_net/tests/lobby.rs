@@ -445,6 +445,68 @@ fn a_cell_session_starts_with_shared_objects_and_every_marker_is_voted() {
             "peer {id}"
         );
     }
+    // The newcomer restarts. Its store is not resumed; the refusal says what to do, and a
+    // new identifier with a new store takes the next seat and learns both markers.
+    net.peers[late] = Session::new(config(late), 0);
+    let dir = net.store(late).unwrap();
+    let error = Session::resume_cell(config(late), 0, net.now, &dir)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("a new SessionConfig::uid") && error.contains("request_join"),
+        "{error}"
+    );
+    let again = net.add();
+    let everyone: Vec<usize> = net.all().into_iter().filter(|id| *id != late).collect();
+    net.run(&everyone, 3000);
+    let peer = &net.peers[again];
+    assert_eq!(peer.index(), Some(8));
+    assert!(peer.ready() && peer.markers_ready());
+    let held = peer.shared_snapshot().unwrap();
+    assert!(held.contains_key(&marker) && held.contains_key(&second));
+    // The old seat stays on the roster: the index is spent.
+    assert_eq!(net.peers[0].roster_index(uid(late)), Some(7));
+}
+
+#[test]
+fn the_writer_warns_as_the_roster_indices_run_low() {
+    let mut net = Net::lobby(7);
+    net.start(Profile::Cell, AdmissionPolicy::Open).unwrap();
+    net.run(&[0, 1, 2, 3, 4, 5, 6], 300);
+    // Devices come and go until 56 indices are issued: eight remain.
+    for _ in 7..56 {
+        let id = net.add();
+        let active = [0, 1, 2, 3, 4, 5, 6, id];
+        // The writer relays the start record to outsiders at most once in five seconds, and
+        // a newcomer then replays the history a revision at a time: the wait grows with it.
+        let mut waited = 0;
+        while !net.member(id) && waited < 30_000 {
+            net.run(&active, 100);
+            waited += 100;
+        }
+        assert!(net.member(id), "peer {id}");
+        let index = net.peers[id].index().unwrap();
+        net.peers[id].leave_session().unwrap();
+        for peer in 0..7 {
+            let mut out = Vec::new();
+            net.peers[peer].on_drop_track(index, net.now, &mut out);
+            net.queue.extend(out.into_iter().map(|frame| (peer, frame)));
+        }
+        net.run(&[0, 1, 2, 3, 4, 5, 6], 1500);
+    }
+    let said: Vec<_> = (0..7)
+        .flat_map(|id| net.peers[id].take_diagnostics())
+        .collect();
+    let low: Vec<_> = said
+        .iter()
+        .filter(|d| d.what == "roster_indices_low")
+        .collect();
+    assert_eq!(low.len(), 1, "{low:?}");
+    assert!(
+        low[0].message.starts_with("8 of the session's 64"),
+        "{low:?}"
+    );
 }
 
 #[test]

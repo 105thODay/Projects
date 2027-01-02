@@ -693,7 +693,8 @@ impl Session {
     /// Reopens, after a restart, the store a lobby's `start_match` made on this device
     /// (`cell_storage` named `dir`). The roster, capacity, marker cap, cells and admission
     /// policy come from the start record kept there; `config` supplies the identifier and
-    /// the rates. Only a member of the starting roster can resume yet.
+    /// the rates. Only a starting member resumes (Decided 2 January 2027): a newcomer never
+    /// votes, so after a restart it rejoins under a new identifier with a new store.
     pub fn resume_cell(
         mut config: SessionConfig,
         utc_base_us: i64,
@@ -733,9 +734,13 @@ impl Session {
         let me = parse_uid(&config.uid);
         if me.is_none_or(|me| !initial.contains(&Uid(me))) {
             return Err(invalid(format!(
-                "this device ({}) joined after the session started, and resuming a \
-                 newcomer's store is not built yet. It must stay out of the session under \
-                 this identifier: its store holds promises that a fresh start would break",
+                "this device ({}) joined after the session started, and only a starting \
+                 member resumes, because only a starting member can hold a voting seat. \
+                 Rejoin as a newcomer: a new SessionConfig::uid, Session::new, a new \
+                 cell_storage directory, then request_join. It takes a new seat under the \
+                 admission policy, so a sponsored session needs a sponsor again and a \
+                 closed one will not admit it. Never reuse this identifier with an empty \
+                 store: it could issue a marker identifier twice",
                 config.uid
             )));
         }

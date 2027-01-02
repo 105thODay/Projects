@@ -293,12 +293,8 @@ fn sponsored_admits_on_a_members_word_and_not_before() {
     );
     assert_eq!(net.peers[newcomer].index(), Some(7));
     assert_eq!(net.peers[newcomer].writer_term(), Some(64));
-    for id in 0..7 {
-        assert_eq!(
-            net.peers[id].roster_index(uid(newcomer)),
-            Some(7),
-            "peer {id}"
-        );
+    for (id, peer) in net.peers.iter().take(7).enumerate() {
+        assert_eq!(peer.roster_index(uid(newcomer)), Some(7), "peer {id}");
     }
 }
 

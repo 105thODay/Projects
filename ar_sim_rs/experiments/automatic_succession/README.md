@@ -59,7 +59,7 @@ No recorded process exceeded the 200,000-bit rolling limit or reported send or d
 ## Limits
 
 - This is an in-memory protocol for trusted peers. The commit mask is the proposer's report of acknowledgments. There is no authentication or independent proof of the votes. All participants must use the same roster order, session identifier and limits.
-- A partitioned peer can reconnect with its process state intact. A cold restart loses promises, acceptances and ballot counters. Never start a fresh instance under a previously used identity in a live session. Start a new session after state loss. Durable recovery and log compaction remain open.
-- The five seats stay fixed. No automatic voter replacement or explicit transfer to a named successor is implemented. Three unavailable voting seats can block administrative changes indefinitely.
+- A partitioned peer can reconnect with its process state intact. A cold restart loses promises, acceptances and ballot counters. Never start a fresh instance under a previously used identity in a live session. Start a new session after state loss. For new sessions, [persistent voting and cold restart](../persistent_voters/) are available separately. Log compaction remains open.
+- The five seats stay fixed. A separate [durable mode](../voter_replacement/) supports automatic voter replacement. Explicit transfer to a named successor remains open. Three unavailable voting seats can block administrative changes indefinitely.
 - The replicated object is the session record. Marker creates, deletes and the retained-item cap still use the existing peer protocol. Concurrent claims on the last marker slot are outside this integration. No election rebases the world or restores objects missing from every reachable peer.
 - These measurements use Linux loopback. Android hardware, radio links, WAN federation and continuous membership churn remain untested.

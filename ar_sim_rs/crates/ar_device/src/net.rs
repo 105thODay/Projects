@@ -13,6 +13,9 @@
 //!             The preflight and the qualification multicast check use it.
 //!   session   `role=leader|member uid=<8 hex> session=<8 hex>`: L5 per `ar_net::session`. Members
 //!             join (at `join_at_s`), are admitted, catch up and then send.
+//!             Persistent runs use voter_dir=, voter_start=create|resume and input_hz=0.
+//!             shared_objects=1 adds durable marker_at_s / delete_at_s one-shot requests.
+//!             replace_voters=1 enables guarded seat changes in new persistent sessions.
 //!             Optional succession= lists at least five comma-separated UIDs in roster order.
 //!             Members can rejoin (`leave_at_s`, `rejoin_at_s`); the leader closes at `close_at_s`.
 //!
@@ -48,7 +51,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use crate::Args;
 use ar_net::api::{Indication, Refusal, Uid};
 use ar_net::ledger::{Class, Ledger};
-use ar_net::session::{Outgoing, Session, SessionConfig, MARKER_LOCAL_BASE};
+use ar_net::session::{Outgoing, Session, SessionConfig, Startup, MARKER_LOCAL_BASE};
 
 const MAX_REPAIR_LIST: usize = 32;
 const RESEND_HOLDOFF_NS: u64 = 100_000_000;
@@ -56,7 +59,12 @@ const RESEND_HOLDOFF_NS: u64 = 100_000_000;
 const SESSION_INDEX_SPACE: usize = 64;
 
 struct SessionArgs {
+    replace: bool,
+    marker_at: Option<u64>,
+    delete_at: Option<u64>,
+    objects: bool,
     succession: Option<Vec<Uid>>,
+    storage: Option<(std::path::PathBuf, Startup)>,
     leader: bool,
     uid: String,
     session: u32,
@@ -166,7 +174,40 @@ impl Config {
                         .collect::<Result<Vec<_>, _>>()?,
                 )
             };
+            let dir = args.text("voter_dir", "");
+            let startup = args.text("voter_start", "");
+            let storage = match (dir.is_empty(), startup.as_str(), succession.is_some()) {
+                (true, "", _) => None,
+                (false, "create", true) => Some((dir.into(), Startup::Create)),
+                (false, "resume", true) => Some((dir.into(), Startup::Resume)),
+                _ => {
+                    return Err(
+                        "supply succession=, voter_dir= and voter_start=create|resume together"
+                            .into(),
+                    )
+                }
+            };
+            let replace = match args.number::<u8>("replace_voters", 0)? {
+                0 => false,
+                1 if storage.is_some() => true,
+                _ => return Err("replace_voters=1 needs durable voting".into()),
+            };
+            let objects = match args.number::<u8>("shared_objects", 0)? {
+                0 => false,
+                1 if replace => true,
+                _ => return Err("shared_objects=1 needs replace_voters=1".into()),
+            };
+            let marker_at = optional_ns(args.number("marker_at_s", -1.0)?);
+            let delete_at = optional_ns(args.number("delete_at_s", -1.0)?);
+            if !objects && (marker_at.is_some() || delete_at.is_some()) {
+                return Err("one-shot markers need shared_objects=1".into());
+            }
             Mode::Session(SessionArgs {
+                objects,
+                marker_at,
+                delete_at,
+                replace,
+                storage,
                 succession,
                 leader: role == "leader",
                 uid,
@@ -182,11 +223,28 @@ impl Config {
             })
         };
         let cells: u32 = args.number("cells", 0)?;
+        if let Mode::Session(s) = &mode {
+            if s.replace && !(1..=8).contains(&cells) {
+                return Err("replacement needs cells=1..8".into());
+            }
+        }
         let default_cell = match &mode {
             Mode::Fixed { id, n } if cells > 0 => (*id as u32) / ((*n as u32 / cells).max(1)),
             _ => 0,
         };
         let cell: u32 = args.number("cell", default_cell)?;
+        if let Mode::Session(s) = &mode {
+            if s.replace
+                && s.succession
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .position(|u| u.0 == u32::from_str_radix(&s.uid, 16).unwrap())
+                    .is_none_or(|i| i % cells as usize != cell as usize)
+            {
+                return Err("replacement requires cell = roster index modulo cells".into());
+            }
+        }
         if cells > 0 && (cell >= cells || u32::from(group.ip().octets()[3]) + cells > 255) {
             return Err("cell must be below cells, and the cell groups must fit above the session group's last octet".into());
         }
@@ -227,7 +285,7 @@ impl Config {
             ("opportunity_hz", config.opportunity_hz),
             ("session_hz", config.session_hz),
         ] {
-            if value <= 0.0 {
+            if !value.is_finite() || value <= 0.0 {
                 return Err(format!("{name} must be positive"));
             }
         }
@@ -236,6 +294,11 @@ impl Config {
         }
         if config.input_hz < 0.0 || config.marker_hz < 0.0 || config.delete_hz < 0.0 {
             return Err("input_hz, marker_hz and delete_hz must not be negative".into());
+        }
+        if matches!(&config.mode, Mode::Session(s) if s.storage.is_some())
+            && (config.input_hz != 0.0 || config.marker_hz != 0.0 || config.delete_hz != 0.0)
+        {
+            return Err("durable voter runs require input_hz=0 marker_hz=0 delete_hz=0 (event and marker recovery are separate)".into());
         }
         Ok(config)
     }
@@ -304,6 +367,7 @@ enum Action {
         wire: Vec<u8>,
     },
     Summary {
+        t_ns: u64,
         sender: i32,
         epoch: u32,
     },
@@ -705,6 +769,7 @@ impl Receiver {
                 }
                 MessageKind::Control => {
                     let _ = self.actions.send(Action::Summary {
+                        t_ns,
                         sender: message.sender,
                         epoch: message.membership_epoch.max(0) as u32,
                     });
@@ -741,6 +806,7 @@ struct Sender {
     to_cell: bool,
     codec: CotCodec,
     ledger: Ledger,
+    authority_headroom: u64,
     overhead_bytes: u64,
     log: BufWriter<File>,
     sent: HashMap<&'static str, u64>,
@@ -766,7 +832,16 @@ impl Sender {
         encode_ns: u128,
     ) -> std::io::Result<bool> {
         let bits = self.bits(wire);
-        if !self.ledger.admits(t_ns, bits, class) {
+        // Keep space for authority messages inside the existing state/control
+        // allocation. Only actual transmitted bits are ever charged.
+        let margin = if matches!(class, Class::State | Class::Control)
+            && kind != ar_net::session::kind::AUTHORITY
+        {
+            self.authority_headroom
+        } else {
+            0
+        };
+        if !self.ledger.admits(t_ns, bits + margin, class) {
             *self.deferred.entry(class.name()).or_default() += 1;
             writeln!(self.log, "D,{t_ns},{},{kind},{sequence}", class.name())?;
             return Ok(false);
@@ -850,13 +925,8 @@ pub fn run(args: &Args) -> Result<(), String> {
             .map(|file| BufWriter::with_capacity(1 << 20, file))
             .map_err(|e| format!("{}: {e}", path.display()))
     };
-    let tx_log = open_log(format!("tx_{log_id}.csv"))?;
-    let rx_log = open_log(format!("rx_{log_id}.csv"))?;
-
-    let socket = open_socket(&config)?;
-    let receive_socket = socket
-        .try_clone()
-        .map_err(|e| format!("socket clone: {e}"))?;
+    let resuming =
+        matches!(&config.mode, Mode::Session(s) if matches!(s.storage, Some((_,Startup::Resume))));
     let participants = config.participants();
     let codec = CotCodec::new(WireForm::TakLean, participants, config.session_seed);
     let start = Instant::now();
@@ -868,7 +938,12 @@ pub fn run(args: &Args) -> Result<(), String> {
     // The schedule of HICD calls this device issues: the harness plays the person.
     let (mut join_at, mut leave_at, mut rejoin_at, mut close_at) = match &config.mode {
         Mode::Session(s) if s.succession.is_some() => (
-            Some(s.join_at_ns),
+            // A resume must not automatically undo a persisted leave or closed session.
+            if s.storage.is_some() {
+                None
+            } else {
+                Some(s.join_at_ns)
+            },
             s.leave_at_ns,
             s.rejoin_at_ns,
             s.close_at_ns,
@@ -891,7 +966,34 @@ pub fn run(args: &Args) -> Result<(), String> {
                 catchup_window_ns: s.catchup_window_ns,
                 end_us: utc_base_us + (config.duration_ns / 1000) as i64,
             };
-            Some(if let Some(initial) = &s.succession {
+            Some(if let Some((dir, startup)) = &s.storage {
+                let now = if resuming { 1_000_000_000 } else { 0 };
+                let initial = s.succession.as_deref().unwrap();
+                if s.objects {
+                    Session::shared_objects(
+                        cfg,
+                        utc_base_us,
+                        initial,
+                        now,
+                        dir,
+                        *startup,
+                        config.cells as u8,
+                    )
+                } else if s.replace {
+                    Session::rotating_succession(
+                        cfg,
+                        utc_base_us,
+                        initial,
+                        now,
+                        dir,
+                        *startup,
+                        config.cells as u8,
+                    )
+                } else {
+                    Session::durable_succession(cfg, utc_base_us, initial, now, dir, *startup)
+                }
+                .map_err(|e| format!("authority storage {}: {e}", dir.display()))?
+            } else if let Some(initial) = &s.succession {
                 Session::with_succession(cfg, utc_base_us, initial, 0)
                     .map_err(|r| format!("invalid succession roster: {r}"))?
             } else {
@@ -899,6 +1001,31 @@ pub fn run(args: &Args) -> Result<(), String> {
             })
         }
     };
+    let mut state_sequence: i64 = if matches!(&config.mode, Mode::Session(s) if s.storage.is_some())
+    {
+        // Allocate a fresh, nonoverlapping range for the process before any state.
+        session
+            .as_mut()
+            .unwrap()
+            .reserve_state_sequences(
+                ((config.duration_ns as f64 / 1e9) * config.opportunity_hz).ceil() as i64,
+            )
+            .map_err(|e| format!("state sequence reservation: {e}"))?
+    } else {
+        0
+    };
+    // A restarted sender cannot reconstruct rolling charges. Hold the exclusive
+    // lock through one full ledger window before receiving or sending traffic.
+    if resuming {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    // A refused second opener must not truncate the running instance's logs.
+    let tx_log = open_log(format!("tx_{log_id}.csv"))?;
+    let rx_log = open_log(format!("rx_{log_id}.csv"))?;
+    let socket = open_socket(&config)?;
+    let receive_socket = socket
+        .try_clone()
+        .map_err(|e| format!("socket clone: {e}"))?;
     let (fixed_id, uid) = match &config.mode {
         Mode::Fixed { id, .. } => (*id, String::new()),
         Mode::Session(s) => (-1, s.uid.clone()),
@@ -970,6 +1097,7 @@ pub fn run(args: &Args) -> Result<(), String> {
         cell_group: cell_group(&config).map(SocketAddr::V4),
         to_cell: false,
         codec,
+        authority_headroom: 0,
         ledger: Ledger::new(
             config.limit_bits,
             config.urgent_reserve_bits,
@@ -991,6 +1119,10 @@ pub fn run(args: &Args) -> Result<(), String> {
     let summary_period = 1e9 / config.summary_hz;
     let session_period = 1e9 / config.session_hz;
     let mut next_event_ns = config.warmup_ns + rng.exponential_ns(config.input_hz);
+    let (mut marker_at, mut delete_at) = match &config.mode {
+        Mode::Session(s) => (s.marker_at, s.delete_at),
+        _ => (None, None),
+    };
     let mut next_marker_ns = config.warmup_ns + rng.exponential_ns(config.marker_hz);
     let mut next_delete_ns = config.warmup_ns + rng.exponential_ns(config.delete_hz);
     let mut next_state_ns = 0f64;
@@ -998,7 +1130,6 @@ pub fn run(args: &Args) -> Result<(), String> {
     let mut next_summary_ns = 0f64;
     let mut next_calibration_ns = config.calibration_period_ns / 2;
     let mut event_sequence: i64 = 0;
-    let mut state_sequence: i64 = 0;
     let mut highest_complete: i64 = 0;
     let mut recent_onsets: VecDeque<u64> = VecDeque::new();
     let mut events: HashMap<i64, Arc<Vec<u8>>> = HashMap::new();
@@ -1014,9 +1145,14 @@ pub fn run(args: &Args) -> Result<(), String> {
     let mut last_index: Option<i32> = None;
     let mut was_leaving = false;
 
+    let first_tick = if resuming {
+        start.elapsed().as_nanos() as u64
+    } else {
+        0
+    };
     let mut tick: u64 = 0;
     loop {
-        let tick_ns = seconds_ns(tick as f64 / config.opportunity_hz);
+        let tick_ns = first_tick + seconds_ns(tick as f64 / config.opportunity_hz);
         let elapsed = start.elapsed().as_nanos() as u64;
         if tick_ns > elapsed {
             std::thread::sleep(Duration::from_nanos(tick_ns - elapsed));
@@ -1042,9 +1178,10 @@ pub fn run(args: &Args) -> Result<(), String> {
                 Action::Summary {
                     sender: from,
                     epoch,
+                    t_ns,
                 } => {
                     if let Some(s) = session.as_mut() {
-                        s.on_summary(from, epoch);
+                        s.on_summary_at(from, epoch, t_ns);
                     }
                 }
                 Action::DropTrack { sender: from, t_ns } => {
@@ -1107,7 +1244,37 @@ pub fn run(args: &Args) -> Result<(), String> {
                         }
                     }
                 }
+                if s.markers_ready() && s.pending_marker().is_none() {
+                    if marker_at.is_some_and(|at| now >= at) {
+                        marker_at = None;
+                        let actor = s.index().unwrap();
+                        let point = cot_draft::authority::MarkerPoint {
+                            frame: 1,
+                            xyz_mm: [actor * 1000, (now / 1_000_000) as i32, 1600],
+                            style: 1,
+                        };
+                        match s.request_marker(point) {
+                            Ok(id) => writeln!(
+                                sender.log,
+                                "L,{now},marker_requested,{},{},0",
+                                id.owner, id.sequence
+                            )
+                            .map_err(io)?,
+                            Err(_) => s.refused_marker(),
+                        }
+                    } else if delete_at.is_some_and(|at| now >= at) {
+                        if let Some(item) = s.live_markers().first() {
+                            s.request_tombstone(*item)
+                                .map_err(|e| format!("tombstone refused: {e}"))?;
+                            delete_at = None;
+                        }
+                    }
+                }
                 s.tick(now, &mut l5_out);
+                if let Some(err) = s.storage_error() {
+                    stop.store(true, Ordering::Relaxed);
+                    return Err(format!("authority storage failure: {err}"));
+                }
                 let leaving = s.leaving_now();
                 if leaving && !was_leaving {
                     // HICD leave_session: this member's own track goes out with stale before start.
@@ -1147,6 +1314,21 @@ pub fn run(args: &Args) -> Result<(), String> {
                 s.ready()
             }
         };
+
+        // Prioritize active voters and the writer. Standbys need only enough
+        // headroom for a presence report or an install acknowledgment.
+        if matches!(&config.mode, Mode::Session(s) if s.replace) {
+            let peer = session.as_ref().unwrap();
+            let holds_seat = peer
+                .index()
+                .is_some_and(|i| Gate::bit(peer.voter_mask().unwrap(), i));
+            sender.authority_headroom =
+                if holds_seat || peer.is_leader() || peer.authority_pending() {
+                    12_000
+                } else {
+                    2_500
+                };
+        }
 
         // L5 frames: urgent ones on three opportunities, the rest once (they retry on their own).
         for frame in l5_out.drain(..) {

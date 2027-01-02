@@ -98,12 +98,31 @@ pub enum Action {
     Promise(Option<(u64, Decision)>),
     Accept(Decision),
     Accepted,
-    Commit { voters: u64, value: Decision },
+    Commit {
+        voters: u64,
+        value: Decision,
+    },
     Sync,
     Present,
     Install(Decision),
     Installed,
+    /// A device that can never vote asks for the session's state in place of its history.
+    Fetch,
+    /// The writer's answer: the latest commit, as `Commit` carries it, and how many
+    /// `Items` messages hold the marker map at that revision.
+    State {
+        voters: u64,
+        parts: u8,
+        value: Decision,
+    },
+    /// Part `.0` (from 1) of the marker map at this message's revision and ballot: the
+    /// latest edit of each item, a create or a tombstone.
+    Items(u8, Vec<MarkerEdit>),
 }
+
+/// The edits of one `Items` message, as text, stay within this many bytes, so the frame
+/// fits the 1,200-byte payload with a full-size envelope.
+pub const ITEMS_TEXT: usize = 800;
 
 /// Revision is the slot being voted on, or the committed revision for heartbeats and sync.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -219,6 +238,20 @@ impl Action {
             Self::Installed => "j".into(),
             Self::Install(d) => format!("n:{}", d.detail()),
             Self::Present => "i".into(),
+            Self::Fetch => "f".into(),
+            Self::State {
+                voters,
+                parts,
+                value,
+            } => format!("t:{voters}:{parts}:{}", value.detail()),
+            Self::Items(part, edits) => format!(
+                "m:{part}:{}",
+                edits
+                    .iter()
+                    .map(MarkerEdit::to_string)
+                    .collect::<Vec<_>>()
+                    .join(";")
+            ),
         }
     }
 
@@ -232,6 +265,7 @@ impl Action {
             "q" => Ok(Self::Sync),
             "j" => Ok(Self::Installed),
             "i" => Ok(Self::Present),
+            "f" => Ok(Self::Fetch),
             _ => {
                 let (kind, tail) = text.split_once(':').ok_or_else(invalid)?;
                 match kind {
@@ -248,6 +282,30 @@ impl Action {
                         Ok(Self::Current(number(serial, "heartbeat serial")?, tokens))
                     }
                     "o" => Ok(Self::Request(tail.parse()?)),
+                    "t" => {
+                        let mut fields = tail.splitn(3, ':');
+                        let mut next = || fields.next().ok_or_else(invalid);
+                        let voters = number(next()?, "voters")?;
+                        let parts = number(next()?, "parts")?;
+                        let value = Decision::parse(next()?)?;
+                        if parts > 50 {
+                            return Err(invalid());
+                        }
+                        Ok(Self::State {
+                            voters,
+                            parts,
+                            value,
+                        })
+                    }
+                    "m" => {
+                        let (part, list) = tail.split_once(':').ok_or_else(invalid)?;
+                        let part = number(part, "part")?;
+                        if !(1..=50).contains(&part) || list.split(';').count() > 50 {
+                            return Err(invalid());
+                        }
+                        let edits = list.split(';').map(str::parse).collect::<Result<_, _>>()?;
+                        Ok(Self::Items(part, edits))
+                    }
                     "h" => Ok(Self::Heartbeat(number(tail, "heartbeat serial")?)),
                     "n" => Ok(Self::Install(Decision::parse(tail)?)),
                     "a" => Ok(Self::Accept(Decision::parse(tail)?)),
@@ -334,6 +392,12 @@ mod tests {
             Action::Present,
             Action::Install(d.clone()),
             Action::Installed,
+            Action::Fetch,
+            Action::State {
+                voters: (1 << 63) | 6,
+                parts: 50,
+                value: d.clone(),
+            },
         ] {
             let m = Draft::Authority(Authority {
                 marker_limit: 0,
@@ -356,6 +420,10 @@ mod tests {
             "a:1,0,0,1,xyz",
             "v:1:2,3,4,5,6",
             "c:256:1,2,0,0,abc",
+            "f:1",
+            "t:7:51:1,2,0,0,0000000100000002000000030000000400000005",
+            "m:0:1.1.1",
+            "m:1:",
         ] {
             assert!(Action::parse(malformed).is_err());
         }
@@ -397,8 +465,15 @@ mod tests {
             Action::Accept(d.clone()),
             Action::Commit {
                 voters: (1 << 63) | 6,
+                value: d.clone(),
+            },
+            Action::State {
+                voters: (1 << 63) | 6,
+                parts: 50,
                 value: d,
             },
+            // As many full-size edits as the text budget holds.
+            Action::Items(50, vec![op; ITEMS_TEXT / (op.to_string().len() + 1)]),
         ] {
             let m = Draft::Authority(Authority {
                 marker_limit: 50,

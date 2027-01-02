@@ -4,6 +4,7 @@
 //! acceptor must resume its own durable snapshot, never rejoin from empty memory.
 mod objects;
 mod replacement;
+mod snapshot;
 pub(super) mod storage;
 use super::*;
 use cot_draft::authority::{Action, Authority, Decision};
@@ -59,6 +60,13 @@ pub(super) struct Succession {
     next_sync: u64,
     next_replay: u64,
     pending_drops: u64,
+    // The starting roster's size: only its members ever hold a voting seat.
+    founders: usize,
+    // Revisions below `base + 2` are not held: a snapshot stood in for them.
+    base: u64,
+    snapshot: Option<snapshot::Snapshot>,
+    next_fetch: u64,
+    next_state: u64,
 }
 
 fn owner(ballot: u64) -> usize {
@@ -82,6 +90,11 @@ impl Succession {
         Self {
             objects: None,
             rotation: None,
+            founders: roster.len(),
+            base: 0,
+            snapshot: None,
+            next_fetch: 0,
+            next_state: 0,
             committed: Decision {
                 edit: None,
                 seats: VOTERS,
@@ -863,10 +876,9 @@ impl Session {
         if let Some(seen) = seen.filter(|&rev| rev < self.revision && rev >= 1) {
             // Replay exactly the missing revision. Even a closed peer may repair the
             // terminal record. Only voters and the current writer relay history.
-            if now >= s.next_replay
-                && (self.config.leader || self.my_index.is_some_and(|i| s.voter(i as usize)))
-            {
-                let (b, v, d) = s.history[(seen - 1) as usize].clone();
+            // A writer that joined by snapshot holds no revision older than it.
+            let relays = self.config.leader || self.my_index.is_some_and(|i| s.voter(i as usize));
+            if let (true, true, Some((b, v, d))) = (now >= s.next_replay, relays, s.replay(seen)) {
                 s.next_replay = now.saturating_add(50 * MS);
                 self.emit(
                     seen + 1,
@@ -887,6 +899,12 @@ impl Session {
         if m.action == Action::Sync {
             return;
         }
+        if m.action == Action::Fetch {
+            return self.send_snapshot(now, out);
+        }
+        if matches!(m.action, Action::State { .. } | Action::Items(..)) {
+            return self.on_snapshot(m, now);
+        }
         if s.objects.is_some()
             && m.revision > self.revision
             && matches!(
@@ -904,6 +922,11 @@ impl Session {
             || (matches!(m.action, Action::Heartbeat(_) | Action::Current(..))
                 && m.revision > self.revision)
         {
+            // A device that never votes skips the history when it is far behind.
+            if self.fetch_snapshot(m.revision - self.revision, now, out) {
+                return;
+            }
+            let s = self.succession.as_mut().unwrap();
             if now >= s.next_sync {
                 s.next_sync = now.saturating_add(RANK_DELAY);
                 self.emit(self.revision, 0, Action::Sync, now, out);

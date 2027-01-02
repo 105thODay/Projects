@@ -584,3 +584,115 @@ fn a_member_resumes_a_lobby_started_session_from_its_store() {
         .to_string();
     assert!(error.contains("belongs to session"), "{error}");
 }
+
+/// Runs until `id` is a member with its markers unlocked; returns the milliseconds taken.
+fn join_time(net: &mut Net, id: usize) -> u64 {
+    let everyone = net.all();
+    let mut waited = 0;
+    while !(net.member(id) && net.peers[id].markers_ready()) && waited < 60_000 {
+        net.run(&everyone, 10);
+        waited += 10;
+    }
+    waited
+}
+
+#[test]
+fn a_newcomer_takes_a_snapshot_and_skips_the_history() {
+    let mut net = Net::shared("snapshot", 7);
+    net.start(Profile::Cell, AdmissionPolicy::Open).unwrap();
+    let everyone = net.all();
+    net.run(&everyone, 300);
+    // Forty markers and eight deletes: forty-eight revisions of history.
+    let mut placed = Vec::new();
+    for n in 0..40 {
+        placed.push(net.peers[n % 7].request_marker(point(n as i32)).unwrap());
+        net.run(&everyone, 500);
+    }
+    for (n, marker) in placed.iter().take(8).enumerate() {
+        net.peers[(n + 3) % 7].request_tombstone(*marker).unwrap();
+        net.run(&everyone, 500);
+    }
+    let held = net.peers[0].shared_snapshot().unwrap().clone();
+    assert_eq!(held.len(), 40);
+    assert_eq!(held.values().filter(|m| m.point.is_none()).count(), 8);
+    assert_eq!(net.peers[0].summary()["revision"], 49);
+    // The newcomer waits for the start record (relayed at most once in five seconds), then
+    // takes the state in one exchange however long the history is.
+    let late = net.add();
+    let waited = join_time(&mut net, late);
+    assert!(waited <= 6_500, "joined after {waited} ms");
+    let notes = net.peers[late].take_notes();
+    let installed: Vec<_> = notes
+        .iter()
+        .filter(|n| n.what == "snapshot_installed")
+        .collect();
+    assert_eq!(installed.len(), 1);
+    assert_eq!(installed[0].b, 40, "items in the snapshot");
+    assert!(
+        !notes.iter().any(|n| n.what == "marker_committed"),
+        "no edit was replayed"
+    );
+    assert_eq!(net.peers[late].shared_snapshot(), Some(&held));
+    assert_eq!(net.peers[late].index(), Some(7));
+    assert!(net.seen[late].contains(&Indication::MarkersReady));
+    // It then follows the session a revision at a time, and its own request is voted.
+    let mine = net.peers[late].request_marker(point(-7)).unwrap();
+    let other = net.peers[2].request_marker(point(-8)).unwrap();
+    let everyone = net.all();
+    net.run(&everyone, 1500);
+    for (id, peer) in net.peers.iter().enumerate() {
+        let held = peer.shared_snapshot().unwrap();
+        assert!(
+            held.contains_key(&mine) && held.contains_key(&other),
+            "peer {id}"
+        );
+        assert_eq!(peer.summary()["revision"], 52, "peer {id}");
+    }
+    // A starting member that was away still replays: its store needs the whole history.
+    let away = [0, 1, 2, 3, 4, 6, late];
+    for n in 0..6 {
+        net.peers[n % 5]
+            .request_marker(point(100 + n as i32))
+            .unwrap();
+        net.run(&away, 500);
+    }
+    let everyone = net.all();
+    let mut waited = 0;
+    while net.peers[5].summary()["revision"] != net.peers[0].summary()["revision"] {
+        net.run(&everyone, 10);
+        waited += 10;
+        assert!(waited < 10_000);
+    }
+    net.run(&everyone, 500);
+    assert!(net.peers[5]
+        .take_notes()
+        .iter()
+        .all(|n| n.what != "snapshot_installed"));
+    assert_eq!(
+        net.peers[5].shared_snapshot(),
+        net.peers[0].shared_snapshot()
+    );
+    assert!(waited < 3_000, "caught up after {waited} ms");
+}
+
+#[test]
+fn a_volatile_newcomer_skips_the_history_too() {
+    let mut net = Net::lobby(7);
+    net.start(Profile::Cell, AdmissionPolicy::Open).unwrap();
+    net.run(&[0, 1, 2, 3, 4, 5, 6], 300);
+    // Twenty devices come and go: forty revisions.
+    for _ in 0..20 {
+        let id = net.add();
+        let waited = join_time(&mut net, id);
+        assert!(waited <= 6_500, "peer {id} joined after {waited} ms");
+        let index = net.peers[id].index().unwrap();
+        net.peers[id].leave_session().unwrap();
+        for peer in 0..7 {
+            let mut out = Vec::new();
+            net.peers[peer].on_drop_track(index, net.now, &mut out);
+            net.queue.extend(out.into_iter().map(|frame| (peer, frame)));
+        }
+        net.run(&[0, 1, 2, 3, 4, 5, 6], 1500);
+    }
+    assert_eq!(net.peers[0].summary()["revision"], 41);
+}

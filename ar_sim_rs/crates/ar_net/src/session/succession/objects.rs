@@ -88,7 +88,7 @@ impl Session {
             })
     }
 
-    pub(super) fn objects_ready(&mut self) {
+    pub(in crate::session) fn objects_ready(&mut self) {
         if let Some(o) = self.succession.as_mut().and_then(|s| s.objects.as_mut()) {
             o.challenge = None;
             if !o.announced {
@@ -101,7 +101,7 @@ impl Session {
     /// Queue an immutable point. The returned ID is provisional until the
     /// committed snapshot contains it. A different winner can fill the cap.
     pub fn request_marker(&mut self, point: MarkerPoint) -> Result<ItemId, Refusal> {
-        self.may_place()?;
+        self.may_hold("request_marker")?;
         let actor = self.index().ok_or(Refusal::NotMember)?;
         let intent = self
             .succession

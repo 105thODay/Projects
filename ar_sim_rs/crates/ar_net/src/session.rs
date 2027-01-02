@@ -52,7 +52,7 @@ use cot_draft::{
 };
 
 use crate::api::{
-    Admission, AdmissionPolicy, CellId, Diagnostic, Dissolved, Indication, MarkerChange,
+    Admission, AdmissionPolicy, CellId, CellMode, Diagnostic, Dissolved, Indication, MarkerChange,
     MemberIndex, Profile, Refusal, RosterEntry, Uid, CELL_PLAYERS, GROUP_PLAYERS,
 };
 use crate::ledger::Class;
@@ -290,11 +290,16 @@ pub struct Session {
     /// Lobby: this member heard the cell session under way, so it missed the start record
     /// and asks for it.
     missed_start: bool,
+    /// This device has said why it could not follow a start record.
+    start_failed: bool,
     /// The record that started the cell session, as sent, to relay to a device that lacks it.
     start_wire: Option<Arc<Vec<u8>>>,
     /// How a cell session started from a lobby admits late joiners. None in a session
     /// with a preset roster, where `admit_join` admits by hand.
     policy: Option<AdmissionPolicy>,
+    /// What `start_match` makes of a cell session, and where this device keeps its store.
+    cell_mode: CellMode,
+    cell_dir: Option<std::path::PathBuf>,
     /// Candidates this member sponsors: when to send next, and when to give up.
     sponsoring: BTreeMap<String, (u64, u64)>,
     /// When each member's avatar state was last heard, by roster index.
@@ -344,6 +349,20 @@ impl Session {
         let mut session = Session::new(config, utc_base_us);
         session.phase = Phase::Lobby;
         session
+    }
+
+    /// Where this device keeps its durable store once the lobby becomes a shared-objects
+    /// cell session (HICD 4.14). Every device in the lobby calls this, the party leader
+    /// included, and a newcomer before it asks to join. `dir` must not exist yet, inside a
+    /// directory that does: one store per device per session, private to this device.
+    pub fn cell_storage(&mut self, dir: impl AsRef<std::path::Path>) {
+        self.cell_dir = Some(dir.as_ref().to_path_buf());
+    }
+
+    /// The party leader's choice of what `start_match` makes of a cell session. The default
+    /// is `CellMode::SharedObjects`; the start record carries the choice to every device.
+    pub fn set_cell_mode(&mut self, mode: CellMode) {
+        self.cell_mode = mode;
     }
 
     // ------------------------------------------------------------------------- what the caller reads
@@ -648,7 +667,7 @@ impl Session {
 
     /// The record as it now stands, to send urgently. `start` marks the record that ends a
     /// lobby and starts a cell session, and names its admission policy.
-    fn record_out(&mut self, start: Option<AdmissionPolicy>, t_ns: u64) -> Outgoing {
+    fn record_out(&mut self, start: Option<(AdmissionPolicy, u8)>, t_ns: u64) -> Outgoing {
         let present = self.present_mask().count_ones();
         let (revision, epoch) = (self.revision as i64, i64::from(self.epoch));
         self.note("record_sent", revision, epoch, i64::from(present));
@@ -663,7 +682,8 @@ impl Session {
             marker_cap: self.config.marker_cap as u32,
             roster: self.roster.clone(),
             departed: self.departed.iter().copied().collect(),
-            start: start.map(AdmissionPolicy::code),
+            start: start.map(|(policy, _)| policy.code()),
+            cells: start.map_or(0, |(_, cells)| cells),
             time_us: self.utc(t_ns),
         });
         Outgoing::new(&record, Class::Urgent, kind::RECORD, revision)
@@ -1096,8 +1116,31 @@ impl Session {
             self.counters.records_rejected += 1;
             return;
         };
+        let ids: Vec<u32> = record.roster.iter().filter_map(|u| parse_uid(u)).collect();
+        let marker_cap = record.marker_cap as usize;
+        let vote = self.open_cell(&ids, record.capacity, marker_cap, record.cells, wire, t_ns);
+        let vote = match vote {
+            Ok(vote) => vote,
+            // Said once: the record comes three times and again on every relay.
+            Err(error) => {
+                self.counters.records_rejected += 1;
+                if !std::mem::replace(&mut self.start_failed, true) {
+                    self.advise(
+                        "start_refused",
+                        format!(
+                            "the party leader started a shared-objects session and this \
+                             device could not follow: {error}. This device stays in the \
+                             lobby, outside the session. Correct the store, then call \
+                             request_join; the writer sends the start record again"
+                        ),
+                    );
+                }
+                return;
+            }
+        };
+        self.config.marker_cap = marker_cap;
         let wire = Arc::new(wire.to_vec());
-        self.begin_cell(record.roster, policy, record.capacity, wire, t_ns);
+        self.begin_cell(record.roster, policy, record.capacity, wire, vote);
     }
 
     /// Turns this device's lobby into a cell session: the roster becomes the seat order,
@@ -1109,7 +1152,7 @@ impl Session {
         policy: AdmissionPolicy,
         capacity: u32,
         wire: Arc<Vec<u8>>,
-        t_ns: u64,
+        (vote, store): (succession::Succession, Option<succession::storage::Store>),
     ) {
         let ids: Vec<u32> = roster.iter().filter_map(|uid| parse_uid(uid)).collect();
         let me = parse_uid(&self.config.uid).unwrap_or(0);
@@ -1132,12 +1175,15 @@ impl Session {
         self.missed_start = false;
         self.policy = Some(policy);
         self.start_wire = Some(wire);
-        self.succession = Some(succession::Succession::new(ids.clone(), t_ns));
+        self.succession = Some(vote);
+        self.store = store;
+        self.start_failed = false;
         let seat = ids.iter().position(|id| *id == me);
         self.my_index = seat.map(|seat| seat as i32);
         if let Some(seat) = seat {
             self.state = State::Ready;
             self.markers_ready = true;
+            self.objects_ready();
             self.note("match_started", seat as i64, ids.len() as i64, 0);
             self.roster_changed();
         }
@@ -1327,13 +1373,48 @@ impl Session {
             return Err(self.refuse(call, Refusal::Capability, why));
         }
         seats.sort();
+        // One cell for each eight seats of capacity, and no more cells than members: the
+        // voters' seats are replaced within a cell. 0 is the volatile vote.
+        let cells = match self.cell_mode {
+            CellMode::SharedObjects => {
+                self.config.capacity.div_ceil(8).min(seats.len() as u32) as u8
+            }
+            CellMode::Volatile => 0,
+        };
+        // Build the record, then the vote and its store, and only then change the lobby:
+        // a store that cannot be made leaves the lobby as it was.
+        let lobby = (self.roster.clone(), self.departed.clone(), self.epoch);
         self.roster = seats.iter().map(|(_, uid)| format!("{uid:08x}")).collect();
         self.departed.clear();
         self.epoch += 1;
         self.phase = Phase::Match;
-        let frame = self.record_out(Some(policy), t_ns);
+        let frame = self.record_out(Some((policy, cells)), t_ns);
+        let ids: Vec<u32> = seats.iter().map(|(_, uid)| *uid).collect();
+        let marker_cap = self.config.marker_cap;
+        let vote = self.open_cell(
+            &ids,
+            self.config.capacity,
+            marker_cap,
+            cells,
+            &frame.wire,
+            t_ns,
+        );
+        let vote = match vote {
+            Ok(vote) => vote,
+            Err(error) => {
+                (self.roster, self.departed, self.epoch) = lobby;
+                self.phase = Phase::Lobby;
+                self.revision -= 1;
+                let why = format!(
+                    "the shared-objects session could not start on this device: {error}. \
+                     Nothing was sent and the lobby stands. Correct the store and call \
+                     start_match again, or choose set_cell_mode(CellMode::Volatile)"
+                );
+                return Err(self.refuse(call, Refusal::Capability, why));
+            }
+        };
         let (roster, capacity) = (self.roster.clone(), self.config.capacity);
-        self.begin_cell(roster, policy, capacity, frame.wire.clone(), t_ns);
+        self.begin_cell(roster, policy, capacity, frame.wire.clone(), vote);
         out.push(frame);
         Ok(())
     }
@@ -1484,7 +1565,18 @@ impl Session {
     /// HICD 5.2 `place_marker`, the check before the caller builds the marker: a member, with
     /// its marker controls unlocked, and room under the cap.
     pub fn may_place(&self) -> Result<(), Refusal> {
-        let call = "place_marker";
+        if self.object_limit() != 0 {
+            let why = "this is a shared-objects session, where a marker is a voted request \
+                       that shows once the voters confirm it: call request_marker. An \
+                       unvoted marker would be ignored by every device"
+                .to_string();
+            return Err(self.refuse("place_marker", Refusal::Capability, why));
+        }
+        self.may_hold("place_marker")
+    }
+
+    /// The checks a marker passes however it is made: `place_marker` or `request_marker`.
+    pub(in crate::session) fn may_hold(&self, call: &'static str) -> Result<(), Refusal> {
         if self.index().is_none() {
             let why = format!("this device is {:?}, not a member", self.state);
             Err(self.refuse(call, Refusal::NotMember, why))

@@ -329,6 +329,7 @@ fn invalid_rosters_replayed_legacy_records_and_bad_vote_masks_are_ignored() {
         roster: vec![],
         departed: vec![],
         start: None,
+        cells: 0,
         revision: 200,
         epoch: 5,
         phase: Phase::Closed,

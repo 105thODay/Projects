@@ -82,6 +82,10 @@ pub struct SessionRecord {
     /// is then the seat order, and this is the admission policy for later joins: `c`
     /// closed, `s` sponsored, `o` open (HICD 4.12, 4.13).
     pub start: Option<char>,
+    /// On that record, the cells of a shared-objects session (1 to 8): every device then
+    /// keeps a durable store, the voters rotate, and markers are voted. 0 starts the
+    /// volatile vote, which keeps no store.
+    pub cells: u8,
     pub time_us: i64,
 }
 
@@ -468,6 +472,7 @@ pub fn encode(draft: &Draft) -> Vec<u8> {
                 ]
                 .into_iter()
                 .chain(m.start.map(|policy| ("ap", policy.to_string())))
+                .chain((m.cells != 0).then(|| ("ac", m.cells.to_string())))
                 .collect::<Vec<_>>(),
             ),
             callsign: None,
@@ -691,6 +696,10 @@ pub fn decode(wire: &[u8]) -> Result<Draft, DecodeError> {
                 start: get("arm", "ap")
                     .ok()
                     .and_then(|policy| policy.chars().next()),
+                cells: match get("arm", "ac") {
+                    Ok(cells) => number(&cells, "cells")?,
+                    Err(_) => 0,
+                },
                 time_us,
             }))
         }
@@ -770,6 +779,7 @@ mod tests {
                 roster: roster(8),
                 departed: vec![5],
                 start: None,
+                cells: 0,
                 time_us: 1_794_577_632_000_000,
             }),
             Draft::Record(SessionRecord {
@@ -784,6 +794,7 @@ mod tests {
                 roster: roster(8),
                 departed: vec![],
                 start: Some('s'),
+                cells: 8,
                 time_us: 1_794_577_632_000_000,
             }),
             Draft::Join(JoinRequest {

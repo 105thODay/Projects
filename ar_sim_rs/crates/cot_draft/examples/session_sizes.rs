@@ -24,6 +24,7 @@ fn main() {
             roster: roster(players),
             departed: vec![5],
             start: None,
+            cells: 0,
             time_us: 1_794_577_632_000_000,
         });
         println!("  {players:>3} players: {} B", encode(&record).len());

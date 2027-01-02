@@ -243,6 +243,18 @@ impl AdmissionPolicy {
     }
 }
 
+/// How a cell session keeps its shared state (HICD 4.14, Decided 2 January 2027).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CellMode {
+    /// Every device keeps a durable store, the voters rotate as members come and go, and
+    /// a marker is a request the voters order (`request_marker`, `request_tombstone`).
+    #[default]
+    SharedObjects,
+    /// The vote alone, with nothing kept: a device that restarts rejoins as a newcomer, and
+    /// markers go out unvoted (`place_marker`), so two devices can both fill the last slot.
+    Volatile,
+}
+
 /// Which session a lobby becomes at `start_match` (HICD 4.11, Decided 1 January 2027).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {

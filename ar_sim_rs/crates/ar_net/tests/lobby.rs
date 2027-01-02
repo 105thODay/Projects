@@ -1,8 +1,12 @@
 //! The lobby, the start of a cell session, admission by policy, and the self-close
 //! (HICD 4.11 to 4.13). Real sessions exchange encoded frames; each step is 10 ms.
-use ar_net::api::{AdmissionPolicy, Dissolved, Indication, Profile, Refusal, Uid};
+use ar_net::api::{
+    AdmissionPolicy, CellMode, Dissolved, Indication, MarkerChange, Profile, Refusal, Uid,
+};
 use ar_net::session::{Outgoing, Session, SessionConfig, State};
+use cot_draft::authority::MarkerPoint;
 use cot_draft::Draft;
+use std::path::PathBuf;
 
 const MS: u64 = 1_000_000;
 const SESSION: u32 = 0x2468;
@@ -30,17 +34,53 @@ struct Net {
     queue: Vec<(usize, Outgoing)>,
     seen: Vec<Vec<Indication>>,
     now: u64,
+    /// Where each device keeps its store, when the lobby starts a shared-objects session.
+    root: Option<PathBuf>,
+}
+
+impl Drop for Net {
+    fn drop(&mut self) {
+        self.peers.clear();
+        if let Some(root) = &self.root {
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
 }
 
 impl Net {
-    /// A lobby of `members` devices, all admitted by the party leader and play-ready.
+    /// A lobby of `members` devices that starts the volatile vote.
     fn lobby(members: usize) -> Self {
+        let mut net = Net::gather(members, None);
+        net.peers[0].set_cell_mode(CellMode::Volatile);
+        net
+    }
+
+    /// The same with the default mode, shared objects: every device names its store.
+    fn shared(name: &str, members: usize) -> Self {
+        let root = std::env::temp_dir().join(format!("ar_net_cell_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        Net::gather(members, Some(root))
+    }
+
+    fn store(&self, id: usize) -> Option<PathBuf> {
+        self.root
+            .as_ref()
+            .map(|root| root.join(format!("peer-{id}")))
+    }
+
+    /// A lobby of `members` devices, all admitted by the party leader and play-ready.
+    fn gather(members: usize, root: Option<PathBuf>) -> Self {
         let mut net = Net {
             peers: vec![Session::lobby(config(0), 0)],
             queue: Vec::new(),
             seen: vec![Vec::new()],
             now: 0,
+            root,
         };
+        if let Some(dir) = net.store(0) {
+            net.peers[0].cell_storage(dir);
+        }
         for _ in 1..members {
             net.add();
         }
@@ -65,6 +105,9 @@ impl Net {
     fn add(&mut self) -> usize {
         let id = self.peers.len();
         let mut peer = Session::new(config(id), 0);
+        if let Some(dir) = self.store(id) {
+            peer.cell_storage(dir);
+        }
         peer.request_join(self.now).unwrap();
         self.peers.push(peer);
         self.seen.push(Vec::new());
@@ -325,4 +368,157 @@ fn a_cell_session_closes_itself_after_sixty_seconds_with_two_transmitting() {
         assert!(net.seen[id].contains(&last), "peer {id}");
     }
     assert_eq!(net.peers[0].may_place(), Err(Refusal::NotMember));
+}
+
+/// A point marker at `x` millimeters.
+fn point(x: i32) -> MarkerPoint {
+    MarkerPoint {
+        frame: 1,
+        xyz_mm: [x, 0, 0],
+        style: 0,
+    }
+}
+
+#[test]
+fn a_cell_session_starts_with_shared_objects_and_every_marker_is_voted() {
+    let mut net = Net::shared("default", 7);
+    net.start(Profile::Cell, AdmissionPolicy::Open).unwrap();
+    let everyone = net.all();
+    net.run(&everyone, 300);
+    for (id, peer) in net.peers.iter().enumerate() {
+        assert!(peer.ready() && peer.markers_ready(), "peer {id}");
+        assert!(
+            peer.shared_snapshot().is_some_and(|m| m.is_empty()),
+            "peer {id}"
+        );
+        assert_eq!(peer.summary()["durable"], true, "peer {id}");
+        assert!(
+            net.seen[id].contains(&Indication::MarkersReady),
+            "peer {id}"
+        );
+        assert!(net.store(id).unwrap().join("start").exists(), "peer {id}");
+    }
+    // Seven members under a capacity of 64: seven cells, and the first five seats vote.
+    assert_eq!(net.peers[0].voter_mask(), Some(0b11111));
+    // The unvoted path is closed, and says where to go.
+    assert_eq!(net.peers[3].may_place(), Err(Refusal::Capability));
+    let said = net.peers[3].take_diagnostics();
+    assert!(
+        said.iter().any(|d| d.message.contains("request_marker")),
+        "{said:?}"
+    );
+    let marker = net.peers[3].request_marker(point(1500)).unwrap();
+    net.run(&everyone, 1000);
+    for (id, peer) in net.peers.iter().enumerate() {
+        let held = peer.shared_snapshot().unwrap();
+        assert_eq!(
+            held.get(&marker).and_then(|m| m.point),
+            Some(point(1500)),
+            "peer {id}"
+        );
+        let change = MarkerChange::Created;
+        assert!(
+            net.seen[id].contains(&Indication::MarkerChanged { marker, change }),
+            "peer {id}"
+        );
+    }
+    // A newcomer under the open policy makes its own store, joins, and learns the marker.
+    let late = net.add();
+    let everyone = net.all();
+    net.run(&everyone, 3000);
+    let peer = &net.peers[late];
+    assert_eq!(peer.index(), Some(7));
+    assert!(peer.ready() && peer.markers_ready());
+    assert_eq!(
+        peer.shared_snapshot()
+            .unwrap()
+            .get(&marker)
+            .and_then(|m| m.point),
+        Some(point(1500))
+    );
+    // And it can ask for one of its own.
+    let second = net.peers[late].request_marker(point(-200)).unwrap();
+    net.run(&everyone, 1000);
+    for (id, peer) in net.peers.iter().enumerate() {
+        assert!(
+            peer.shared_snapshot().unwrap().contains_key(&second),
+            "peer {id}"
+        );
+    }
+}
+
+#[test]
+fn a_device_without_a_store_cannot_start_or_follow_and_says_why() {
+    // The party leader named no store: nothing is sent and the lobby stands.
+    let mut net = Net::gather(6, None);
+    assert_eq!(
+        net.start(Profile::Cell, AdmissionPolicy::Sponsored),
+        Err(Refusal::Capability)
+    );
+    let said = net.peers[0].take_diagnostics();
+    assert!(
+        said.iter().any(|d| d.message.contains("cell_storage")),
+        "{said:?}"
+    );
+    assert!(net.queue.is_empty());
+    assert!(net.peers.iter().all(|p| p.ready() && p.in_lobby()));
+    assert_eq!(net.peers[0].epoch(), net.peers[1].epoch());
+    // A member whose store already exists cannot follow the start; it says so once, stays
+    // in the lobby, and takes its seat after the store is corrected.
+    let mut net = Net::shared("follow", 6);
+    std::fs::create_dir(net.store(4).unwrap()).unwrap();
+    net.start(Profile::Cell, AdmissionPolicy::Sponsored)
+        .unwrap();
+    let everyone = net.all();
+    net.run(&everyone, 600);
+    assert!(net.peers[4].in_lobby());
+    let said = net.peers[4].take_diagnostics();
+    let refused: Vec<_> = said.iter().filter(|d| d.what == "start_refused").collect();
+    assert_eq!(refused.len(), 1, "{said:?}");
+    assert!(
+        refused[0]
+            .message
+            .contains("Startup::Create needs a directory"),
+        "{said:?}"
+    );
+    std::fs::remove_dir(net.store(4).unwrap()).unwrap();
+    net.run(&everyone, 3000);
+    assert!(!net.peers[4].in_lobby() && net.peers[4].markers_ready());
+    assert_eq!(net.peers[4].index(), net.peers[0].roster_index(uid(4)));
+}
+
+#[test]
+fn a_member_resumes_a_lobby_started_session_from_its_store() {
+    let mut net = Net::shared("resume", 7);
+    net.start(Profile::Cell, AdmissionPolicy::Sponsored)
+        .unwrap();
+    let everyone = net.all();
+    net.run(&everyone, 300);
+    let marker = net.peers[1].request_marker(point(40)).unwrap();
+    net.run(&everyone, 1000);
+    // Peer 6 holds no voting seat. It stops, and comes back from its store alone.
+    let seat = net.peers[6].index();
+    let others = [0, 1, 2, 3, 4, 5];
+    net.peers[6] = Session::new(config(6), 0);
+    net.run(&others, 500);
+    let dir = net.store(6).unwrap();
+    net.peers[6] = Session::resume_cell(config(6), 0, net.now, &dir).unwrap();
+    net.run(&everyone, 3000);
+    let peer = &net.peers[6];
+    assert_eq!(peer.index(), seat);
+    assert_eq!(peer.admission_policy(), Some(AdmissionPolicy::Sponsored));
+    assert!(peer.ready() && peer.markers_ready());
+    assert!(peer.shared_snapshot().unwrap().contains_key(&marker));
+    // A store from another session is refused in words.
+    let mut other = config(6);
+    other.session += 1;
+    drop(std::mem::replace(
+        &mut net.peers[6],
+        Session::new(config(6), 0),
+    ));
+    let error = Session::resume_cell(other, 0, net.now, &dir)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("belongs to session"), "{error}");
 }

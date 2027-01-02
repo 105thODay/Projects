@@ -11,6 +11,8 @@ const OBJECTS: &[u8] = b"ARVOTE03";
 const ROTATING: &[u8] = b"ARVOTE02";
 const LIMIT: u64 = 16 * 1024 * 1024;
 const BLOCK: u64 = 1024;
+/// The record that started a lobby's session, kept beside the state for `resume_cell`.
+const START: &str = "start";
 
 /// Creation is for a new identity in a new session. Never recreate lost voting state.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -626,6 +628,133 @@ impl Session {
         } else if session.ready() {
             session.objects_ready();
         }
+        Ok(session)
+    }
+
+    /// The vote a lobby's start record begins, made before the session changes so that a
+    /// failure leaves the lobby standing. `cells` 0 is the volatile vote, with no store.
+    /// Otherwise this is `shared_objects` with `Startup::Create`, for a device already in
+    /// a session, and a device outside the starting roster may make one too: it joins as
+    /// a newcomer and learns the history from the writer. The start record is kept beside
+    /// the store, so `resume_cell` needs no roster from the application.
+    pub(in crate::session) fn open_cell(
+        &self,
+        roster: &[u32],
+        capacity: u32,
+        marker_cap: usize,
+        cells: u8,
+        start: &[u8],
+        now: u64,
+    ) -> io::Result<(Succession, Option<Store>)> {
+        let mut s = Succession::new(roster.to_vec(), now);
+        if cells == 0 {
+            return Ok((s, None));
+        }
+        let dir = self.cell_dir.as_ref().ok_or_else(|| {
+            invalid(
+                "this device has no place for its durable store. Call \
+                 Session::cell_storage(dir) before start_match or request_join, with a \
+                 directory that does not exist yet",
+            )
+        })?;
+        if !(1..=8).contains(&cells) || cells as usize > roster.len() {
+            return Err(invalid(format!(
+                "the start record names {cells} cells; a session has 1 to 8 cells and no \
+                 more cells than its {} starting members",
+                roster.len()
+            )));
+        }
+        if !(1..=50).contains(&marker_cap) {
+            return Err(invalid(format!(
+                "the marker cap is {marker_cap}; a shared-objects session takes 1 to 50. \
+                 Set SessionConfig::marker_cap on the party leader's device"
+            )));
+        }
+        let me = parse_uid(&self.config.uid)
+            .ok_or_else(|| invalid("SessionConfig::uid is not eight hex digits"))?;
+        s.rotation = Some(replacement::Rotation::new(cells, roster.len(), now));
+        s.objects = Some(objects::Objects::new(marker_cap));
+        let identity = (
+            self.config.session,
+            me,
+            roster.to_vec(),
+            capacity,
+            marker_cap,
+        );
+        let mut store = Store::open(dir, Startup::Create, identity)?;
+        store.save(&s)?;
+        let mut file = File::create_new(store.dir.join(START))?;
+        file.write_all(start)?;
+        file.sync_all()?;
+        sync_dir(&store.dir)?;
+        Ok((s, Some(store)))
+    }
+
+    /// Reopens, after a restart, the store a lobby's `start_match` made on this device
+    /// (`cell_storage` named `dir`). The roster, capacity, marker cap, cells and admission
+    /// policy come from the start record kept there; `config` supplies the identifier and
+    /// the rates. Only a member of the starting roster can resume yet.
+    pub fn resume_cell(
+        mut config: SessionConfig,
+        utc_base_us: i64,
+        now: u64,
+        dir: impl AsRef<Path>,
+    ) -> io::Result<Self> {
+        let dir = dir.as_ref();
+        let shown = dir.display();
+        let wire = fs::read(dir.join(START)).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "cannot read the start record at {shown}: {e}. resume_cell reopens a \
+                     store that start_match made through Session::cell_storage; a session \
+                     built by Session::shared_objects resumes through that constructor"
+                ),
+            )
+        })?;
+        let Ok(Draft::Record(record)) = cot_draft::decode(&wire) else {
+            return Err(invalid(format!(
+                "the start record at {shown} does not decode. {DAMAGED}"
+            )));
+        };
+        if record.session != config.session {
+            return Err(invalid(format!(
+                "the store at {shown} belongs to session {:#x} and SessionConfig::session \
+                 is {:#x}",
+                record.session, config.session
+            )));
+        }
+        let initial: Vec<Uid> = record
+            .roster
+            .iter()
+            .filter_map(|u| parse_uid(u))
+            .map(Uid)
+            .collect();
+        let me = parse_uid(&config.uid);
+        if me.is_none_or(|me| !initial.contains(&Uid(me))) {
+            return Err(invalid(format!(
+                "this device ({}) joined after the session started, and resuming a \
+                 newcomer's store is not built yet. It must stay out of the session under \
+                 this identifier: its store holds promises that a fresh start would break",
+                config.uid
+            )));
+        }
+        config.capacity = record.capacity;
+        config.marker_cap = record.marker_cap as usize;
+        config.leader = me == initial.first().map(|u| u.0);
+        let startup = Startup::Resume;
+        let mut session = Self::shared_objects(
+            config,
+            utc_base_us,
+            &initial,
+            now,
+            dir,
+            startup,
+            record.cells,
+        )?;
+        session.policy = record.start.and_then(AdmissionPolicy::from_code);
+        session.start_wire = Some(Arc::new(wire));
+        session.cell_dir = Some(dir.to_path_buf());
         Ok(session)
     }
 

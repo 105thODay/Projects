@@ -2,6 +2,7 @@
 //! are the initial acceptors. Losing a majority stalls edits. Never form a smaller electorate.
 //! All peers in a run must start from the same trusted configuration. A restarted
 //! acceptor must resume its own durable snapshot, never rejoin from empty memory.
+mod handoff;
 mod objects;
 mod replacement;
 mod snapshot;
@@ -9,6 +10,7 @@ mod status;
 pub(super) mod storage;
 use super::*;
 use cot_draft::authority::{Action, Authority, Decision};
+pub(super) use handoff::HANDOFF_WAIT;
 
 const MS: u64 = 1_000_000;
 const HEARTBEAT: u64 = 200 * MS;
@@ -76,6 +78,13 @@ pub(super) struct Succession {
     // This device held a seat at the last tick.
     seated: bool,
     first_fetch: Option<u64>,
+    // When the present term began, as this device saw it.
+    office_since: u64,
+    // Writer: since when each member has heard enough more than it does.
+    ahead: BTreeMap<usize, u64>,
+    // Member: the revision at which the writer was first seen pressing a change that
+    // is still undecided, and when.
+    stall: Option<handoff::Stall>,
     // When a majority of voters last answered one of this device's rounds.
     last_quorum: Option<u64>,
     // The outcomes of this device's recent marker requests.
@@ -113,6 +122,9 @@ impl Succession {
             map_withheld: false,
             seated: false,
             first_fetch: None,
+            office_since: now,
+            ahead: BTreeMap::new(),
+            stall: None,
             last_quorum: None,
             outcomes: VecDeque::new(),
             committed: Decision {
@@ -485,9 +497,12 @@ impl Session {
         };
         let reply = match action {
             Action::Probe => {
+                // Two grounds for backing an election: the writer is silent, or its
+                // change has failed twice though its heartbeat still arrives.
+                let silent = now.saturating_sub(s.last_beat) >= SILENCE;
                 if sender == owner(s.committed.term)
                     || me == owner(s.committed.term)
-                    || now.saturating_sub(s.last_beat) < SILENCE
+                    || !(silent || s.stalled(self.revision, now).is_some())
                 {
                     return;
                 }
@@ -647,6 +662,11 @@ impl Session {
                 r.ballot == ballot && r.stage == Stage::Accept && r.replies.count_ones() >= QUORUM
             });
         s.pending_drops &= !value.departed;
+        s.stall = None;
+        if changed {
+            s.office_since = now;
+            s.ahead.clear();
+        }
         s.highest = s.highest.max(ballot);
         s.promised = 0;
         s.accepted = None;
@@ -848,6 +868,8 @@ impl Session {
         if self.config.leader && now >= s.defer_until {
             if let Some(value) = s.retry.take() {
                 let _ = self.begin_round(Some(value), now, out);
+            } else if self.handoff_tick(me, now, out) {
+                // The writer resigns: nothing else is proposed this term.
             } else {
                 self.flush_drops(now, out);
                 if !self.authority_pending() && self.is_leader() {
@@ -868,7 +890,16 @@ impl Session {
             .filter(|&i| i != owner(s.committed.term) && s.member(i))
             .position(|i| i == me)
             .unwrap_or(64);
-        if now.saturating_sub(s.last_beat) >= SILENCE + RANK_DELAY * rank as u64 {
+        let silent = now.saturating_sub(s.last_beat) >= SILENCE + RANK_DELAY * rank as u64;
+        // Only a voter deposes, and only on what it saw itself.
+        let deposing = s.voter(me)
+            && s.stalled(self.revision, now)
+                .is_some_and(|past| past >= RANK_DELAY * rank as u64);
+        let writer = owner(s.committed.term) as i64;
+        if silent || deposing {
+            if deposing && !silent {
+                self.note("deposing_writer", writer, rank as i64, 0);
+            }
             let _ = self.begin_round(None, now, out);
         }
     }
@@ -1006,7 +1037,10 @@ impl Session {
                 s.serial = serial;
                 s.last_beat = now;
                 s.sync_after_restart = false;
-                if s.round.as_ref().is_some_and(|r| r.stage == Stage::Poll) {
+                // A heartbeat ends a poll, unless the poll is against a writer that beats
+                // but cannot decide anything.
+                let polling = s.round.as_ref().is_some_and(|r| r.stage == Stage::Poll);
+                if polling && s.stalled(self.revision, now).is_none() {
                     s.round = None;
                 }
                 if s.objects.as_ref().is_none_or(|o| o.challenge.is_none()) {
@@ -1032,6 +1066,8 @@ impl Session {
             self.commit(m.ballot, voters, value, now);
             return;
         }
+        self.watch_writer(sender, &m, now);
+        let s = self.succession.as_mut().unwrap();
         if !s.member(sender) || !self.ready() {
             return;
         }

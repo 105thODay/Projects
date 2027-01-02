@@ -38,6 +38,8 @@ struct Net {
     now: u64,
     /// Where each device keeps its store, when the lobby starts a shared-objects session.
     root: Option<PathBuf>,
+    /// (listener, speaker) pairs whose avatar states do not arrive: who hears whom.
+    unheard: std::collections::BTreeSet<(usize, usize)>,
 }
 
 impl Drop for Net {
@@ -88,6 +90,7 @@ impl Net {
             seen: vec![Vec::new()],
             now: 0,
             root,
+            unheard: Default::default(),
         };
         if let Some(dir) = net.store(0) {
             net.peers[0].cell_storage(dir);
@@ -141,7 +144,8 @@ impl Net {
         }
         for &i in active {
             for &j in active {
-                if let (true, Some(index)) = (i != j, self.peers[i].index()) {
+                let heard = i != j && !self.unheard.contains(&(j, i));
+                if let (true, Some(index)) = (heard, self.peers[i].index()) {
                     self.peers[j].heard_member(index, now);
                 }
             }
@@ -1355,4 +1359,227 @@ fn join_requests_on_hand_stop_at_the_seats_a_session_can_issue() {
             .is_ok()
     });
     assert!(admitted && kept.is_some());
+}
+
+/// The device that believes it is the writer, if exactly one does.
+fn writer(net: &Net, among: &[usize]) -> Option<usize> {
+    let mut flagged = among
+        .iter()
+        .copied()
+        .filter(|id| net.peers[*id].is_leader());
+    match (flagged.next(), flagged.next()) {
+        (Some(id), None) => Some(id),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_leaving_writer_hands_the_office_over_before_it_goes() {
+    let mut net = Net::lobby(7);
+    net.start(Profile::Cell, AdmissionPolicy::Open).unwrap();
+    let everyone = net.all();
+    // Device 4 hears everyone; every other member misses device 6, and 6 misses device 1.
+    for listener in [0, 1, 2, 3, 5] {
+        net.unheard.insert((listener, 6));
+    }
+    net.unheard.insert((6, 1));
+    net.run(&everyone, 3000);
+    assert_eq!(writer(&net, &everyone), Some(0));
+    let term = net.peers[0].writer_term().unwrap();
+    // The writer leaves. It is still a member until the voters have decided.
+    net.peers[0].leave_session().unwrap();
+    assert!(!net.peers[0].leaving_now() && net.peers[0].ready());
+    let mut waited = 0;
+    while !net.peers[0].leaving_now() {
+        net.run(&everyone, 10);
+        waited += 10;
+        assert!(waited < 1500);
+    }
+    // It named the member that hears the most, with no election and no silence to wait
+    // out: well inside one round limit.
+    assert!(waited <= 200, "handed off after {waited} ms");
+    let others = [1, 2, 3, 4, 5, 6];
+    // Its commit is already on the air as it goes.
+    net.run(&everyone, 50);
+    assert_eq!(writer(&net, &others), Some(4));
+    for id in others {
+        assert_eq!(net.peers[id].leader(), Some(Uid(uid(4))), "device {id}");
+        assert!(net.peers[id].writer_term().unwrap() > term);
+    }
+    let polled = net
+        .peers
+        .iter_mut()
+        .flat_map(|p| p.take_notes())
+        .any(|n| n.what == "authority_timeout");
+    assert!(!polled, "no round timed out");
+    // The successor then confirms the departure, and the session goes on.
+    let index = net.peers[0].index();
+    assert_eq!(index, None);
+    for peer in others {
+        let mut out = Vec::new();
+        net.peers[peer].on_drop_track(0, net.now, &mut out);
+        net.queue.extend(out.into_iter().map(|frame| (peer, frame)));
+    }
+    net.run(&others, 1000);
+    assert_eq!(net.peers[4].seats().present, 6);
+    // A writer with nobody to hand to simply leaves.
+    let mut alone = Net::lobby(1);
+    assert_eq!(alone.peers[0].leave_session(), Err(Refusal::NotMember));
+    alone.peers.clear();
+}
+
+#[test]
+fn a_writer_resigns_to_a_better_placed_member_after_its_tenure_and_the_hold() {
+    // The writer hears two members; device 5 hears all six, the others five.
+    let mut net = Net::lobby(7);
+    net.start(Profile::Cell, AdmissionPolicy::Open).unwrap();
+    let everyone = net.all();
+    for speaker in [3, 4, 5, 6] {
+        net.unheard.insert((0, speaker));
+    }
+    for listener in [1, 2, 3, 4] {
+        net.unheard.insert((listener, 6));
+    }
+    net.unheard.insert((6, 1));
+    // Nothing happens before the writer has served thirty seconds.
+    net.run(&everyone, 29_500);
+    assert_eq!(writer(&net, &everyone), Some(0));
+    net.run(&everyone, 1_500);
+    assert_eq!(
+        writer(&net, &everyone),
+        Some(5),
+        "resigned to the member that hears most"
+    );
+    let notes: Vec<_> = net.peers[0].take_notes();
+    let proposed: Vec<_> = notes
+        .iter()
+        .filter(|n| n.what == "handoff_proposed")
+        .collect();
+    assert_eq!(proposed.len(), 1);
+    assert_eq!(
+        (proposed[0].a, proposed[0].c),
+        (net.peers[5].index().unwrap() as i64, 0)
+    );
+    // The new writer is the best placed, so it keeps the office.
+    net.run(&everyone, 45_000);
+    assert_eq!(writer(&net, &everyone), Some(5));
+
+    // A margin under a quarter moves nothing: the writer hears five, the best hears six.
+    let mut net = Net::lobby(7);
+    net.start(Profile::Cell, AdmissionPolicy::Open).unwrap();
+    net.unheard.insert((0, 6));
+    net.run(&everyone, 45_000);
+    assert_eq!(writer(&net, &everyone), Some(0));
+
+    // The advantage must hold ten seconds: a writer that goes deaf at 40 s resigns at 50.
+    let mut net = Net::lobby(7);
+    net.start(Profile::Cell, AdmissionPolicy::Open).unwrap();
+    net.run(&everyone, 40_000);
+    for speaker in [2, 3, 4, 5, 6] {
+        net.unheard.insert((0, speaker));
+    }
+    net.run(&everyone, 9_000);
+    assert_eq!(
+        writer(&net, &everyone),
+        Some(0),
+        "nine seconds is not enough"
+    );
+    net.run(&everyone, 2_500);
+    assert_eq!(
+        writer(&net, &everyone),
+        Some(1),
+        "equal counts go to the lower identifier"
+    );
+}
+
+#[test]
+fn the_voters_depose_a_writer_whose_change_fails_twice() {
+    // The writer hears nothing the voters answer; everyone hears its heartbeat.
+    let deaf = |_: usize, to: usize, draft: &Draft| {
+        let reply = matches!(
+            action(draft),
+            Some(Action::Promise(_) | Action::Accepted | Action::Support | Action::Installed)
+        );
+        !(to == 0 && reply)
+    };
+    let mut net = mapped("depose", AdmissionPolicy::Closed, 2);
+    let everyone = net.all();
+    // With nothing to decide, a writer that only beats is left alone.
+    for _ in 0..1000 {
+        net.step(&everyone, &deaf);
+    }
+    assert_eq!(writer(&net, &everyone), Some(0));
+    assert_eq!(net.peers[3].summary()["revision"], 3);
+    // A member asks for a marker. The writer proposes it, and again, and cannot finish.
+    let marker = net.peers[5].request_marker(point(9)).unwrap();
+    let request = RequestId {
+        marker,
+        delete: false,
+    };
+    let mut waited = 0;
+    while writer(&net, &everyone) != Some(1) {
+        net.step(&everyone, &deaf);
+        waited += 10;
+        assert!(waited < 5000, "no successor after {waited} ms");
+    }
+    // Two round limits and the hold-back between them, then the election itself.
+    assert!((1620..2400).contains(&waited), "deposed after {waited} ms");
+    assert!(told(&net, 5, request).is_empty() || waited > 1620);
+    let deposing: usize = net
+        .peers
+        .iter_mut()
+        .map(|p| {
+            p.take_notes()
+                .iter()
+                .filter(|n| n.what == "deposing_writer")
+                .count()
+        })
+        .sum();
+    assert!(deposing >= 1);
+    // The successor finishes the one request, and the deposed writer follows it.
+    for _ in 0..200 {
+        net.step(&everyone, &deaf);
+    }
+    assert!(matches!(
+        told(&net, 5, request)[..],
+        [Outcome::Committed { .. }]
+    ));
+    for (id, peer) in net.peers.iter().enumerate() {
+        assert_eq!(peer.leader(), Some(Uid(uid(1))), "device {id}");
+        assert_eq!(peer.shared_snapshot().unwrap().len(), 3, "device {id}");
+    }
+    assert!(!net.peers[0].is_leader());
+}
+
+#[test]
+fn a_durable_writer_hands_over_and_its_successor_revalidates() {
+    let mut net = mapped("leave", AdmissionPolicy::Closed, 2);
+    let everyone = net.all();
+    net.run(&everyone, 1500);
+    net.peers[0].leave_session().unwrap();
+    let mut waited = 0;
+    while writer(&net, &[1, 2, 3, 4, 5, 6]) != Some(1) {
+        net.run(&everyone, 10);
+        waited += 10;
+        assert!(waited < 3000);
+    }
+    // One exchange to decide the handoff, and one for the successor to prove itself
+    // current: still inside one round limit.
+    assert!(waited <= 650, "successor in office after {waited} ms");
+    assert!(net.peers[0].leaving_now());
+    let notes: Vec<_> = net.peers[1].take_notes();
+    assert!(notes.iter().any(|n| n.what == "writer_revalidated"));
+    // The session decides things under the new writer.
+    let others = [1, 2, 3, 4, 5, 6];
+    let marker = net.peers[6].request_marker(point(3)).unwrap();
+    net.run(&others, 1000);
+    for id in others {
+        assert!(
+            net.peers[id]
+                .shared_snapshot()
+                .unwrap()
+                .contains_key(&marker),
+            "device {id}"
+        );
+    }
 }

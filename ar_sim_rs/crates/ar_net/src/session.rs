@@ -325,6 +325,8 @@ pub struct Session {
     /// count of indices left last told to the application.
     answered: BTreeMap<String, u64>,
     join_wait: Option<crate::api::JoinWait>,
+    /// A writer that is leaving: when it stops waiting for its handoff and goes.
+    leaving_at: Option<u64>,
     told_indices: usize,
     record_bytes: usize,
     /// Lobby: this member heard the cell session under way, so it missed the start record
@@ -1679,9 +1681,26 @@ impl Session {
 
     /// HICD 5.5 `leave_session`. The caller then sends its own track with stale before start;
     /// the leader marks it departed when that arrives. Fixed writers must close first.
-    /// An automatic writer stops heartbeats and voting. Its peers still run the full
-    /// election before the successor can confirm the explicit departure.
+    /// An automatic writer resigns first (Decided 2 January 2027): it hands the office to
+    /// the member that hears the most and leaves once the voters have decided, or after
+    /// two round limits if they have not, when its silence starts an election as before.
+    /// Until then it is still a member, and `leaving_now` is false.
     pub fn leave_session(&mut self) -> Result<(), Refusal> {
+        let others = self.present_mask().count_ones() > 1;
+        let writer = self.config.leader && self.succession.is_some() && self.ready();
+        if writer && others && self.leaving_at.is_none() {
+            self.leaving_at = Some(self.clock_ns + succession::HANDOFF_WAIT);
+            self.note("resigning", 0, i64::from(self.epoch), 0);
+            return Ok(());
+        }
+        if self.leaving_at.is_some() {
+            return Ok(());
+        }
+        self.leave_now()
+    }
+
+    /// The departure itself.
+    fn leave_now(&mut self) -> Result<(), Refusal> {
         let Some(index) = self
             .index()
             .filter(|_| !self.config.leader || self.succession.is_some())
@@ -1888,6 +1907,14 @@ impl Session {
         self.bound();
         if self.succession.is_some() {
             self.authority_tick(t_ns, out);
+        }
+        // A resigning writer leaves once its successor holds the office, or its wait is up.
+        if self
+            .leaving_at
+            .is_some_and(|deadline| !self.config.leader || t_ns >= deadline)
+        {
+            self.leaving_at = None;
+            let _ = self.leave_now();
         }
         self.close_tick(t_ns);
         self.sponsor_tick(t_ns, out);

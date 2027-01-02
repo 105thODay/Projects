@@ -268,6 +268,10 @@ fn brief_cut_does_not_start_an_election_and_stale_heartbeat_does_not_defer_one()
 fn explicit_leave_preserves_the_founders_index_and_successor_can_admit() {
     let mut net = Net::new(6);
     net.peers[0].leave_session().unwrap();
+    // A leaving writer resigns first: it hands the office over, then goes.
+    assert!(!net.peers[0].leaving_now());
+    net.run(&[0, 1, 2, 3, 4, 5], 200);
+    assert!(net.peers[0].leaving_now() && net.peers[1].is_leader());
     for i in 1..6 {
         net.drop_track(i, 0);
     }

@@ -309,6 +309,8 @@ impl Session {
         (s.promised, s.accepted, s.round, s.retry) = (0, None, None, None);
         s.recover_writer = false;
         (s.last_beat, s.serial, s.defer_until) = (now, 0, 0);
+        (s.office_since, s.stall) = (now, None);
+        s.ahead.clear();
         if let Some(objects) = &mut s.objects {
             s.map_withheld = !with_map;
             if with_map {

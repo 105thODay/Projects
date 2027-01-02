@@ -118,18 +118,34 @@ impl Session {
         self.lobby_heard.values().filter(lately).count() as u32
     }
 
-    /// Lobby: each member but the party leader reports its count once a second.
+    /// The members this device hears transmitting now: those whose avatar state arrived
+    /// within the last second. A started session's hearing count.
+    pub(super) fn transmitting(&self, t_ns: u64) -> u32 {
+        let lately = |at: &&u64| t_ns < **at + TRANSMITTING_NS;
+        self.last_heard.values().filter(lately).count() as u32
+    }
+
+    /// Each member but the party leader or writer reports its count once a second: in a
+    /// lobby, for the seat order; in a cell session started from one, so that the writer
+    /// can tell when another member is better placed and hand the office over.
     pub(super) fn hearing_tick(&mut self, t_ns: u64, out: &mut Vec<Outgoing>) {
-        let member = self.phase == Phase::Lobby && self.ready() && !self.config.leader;
+        let lobby = self.phase == Phase::Lobby;
+        let cell = self.phase == Phase::Match && self.policy.is_some() && self.succession.is_some();
+        let member = (lobby || cell) && self.ready() && !self.config.leader;
         if !member || t_ns < self.next_hearing_ns {
             return;
         }
         self.next_hearing_ns = t_ns + HEARING_EVERY_NS;
+        let hears = if lobby {
+            self.hearing(t_ns)
+        } else {
+            self.transmitting(t_ns)
+        };
         let report = Draft::Hearing(HearingReport {
             session: self.config.session,
             sender: self.config.uid.clone(),
             epoch: self.epoch,
-            hears: self.hearing(t_ns),
+            hears,
             time_us: self.utc(t_ns),
         });
         out.push(Outgoing::new(&report, Class::Control, kind::HEARING, 0));
@@ -140,7 +156,7 @@ impl Session {
     pub(super) fn on_hearing_report(&mut self, report: HearingReport, t_ns: u64) {
         let index = self.roster.iter().position(|uid| *uid == report.sender);
         if let (true, true, Some(index)) = (self.config.leader, report.epoch == self.epoch, index) {
-            self.on_hearing(index as i32, report.hears);
+            self.hears.insert(index as i32, report.hears);
             self.hearing_at.insert(index as i32, t_ns);
         }
     }

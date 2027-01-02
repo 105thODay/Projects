@@ -52,8 +52,8 @@ use cot_draft::{
 };
 
 use crate::api::{
-    Admission, AdmissionPolicy, CellId, CellMode, Diagnostic, Dissolved, Indication, MarkerChange,
-    MemberIndex, Profile, Refusal, RosterEntry, Uid, CELL_PLAYERS, GROUP_PLAYERS,
+    Admission, AdmissionPolicy, Capabilities, CellId, CellMode, Diagnostic, Dissolved, Indication,
+    MarkerChange, MemberIndex, Profile, Refusal, RosterEntry, Uid, CELL_PLAYERS, GROUP_PLAYERS,
 };
 use crate::ledger::Class;
 
@@ -300,6 +300,12 @@ pub struct Session {
     /// What `start_match` makes of a cell session, and where this device keeps its store.
     cell_mode: CellMode,
     cell_dir: Option<std::path::PathBuf>,
+    /// The capabilities last told to the application, to report the next change against.
+    told: Capabilities,
+    /// The epoch of the record that started a cell session from a lobby, else 0. That
+    /// start reseats the members, so a frame sent under the lobby's seats must not be
+    /// read under the new ones: see `seat_base`.
+    seat_base: u32,
     /// Candidates this member sponsors: when to send next, and when to give up.
     sponsoring: BTreeMap<String, (u64, u64)>,
     /// When each member's avatar state was last heard, by roster index.
@@ -343,8 +349,9 @@ impl Session {
         session
     }
 
-    /// The same, as a lobby (HICD 4.12): the party leader gathers members, and inputs and
-    /// markers wait for its `start_match`. A member learns the phase from the record.
+    /// The same, as a lobby (HICD 4.12): the party leader gathers members, who exchange
+    /// avatar states; inputs and markers wait for its `start_match` and are refused until
+    /// then (`capabilities`). A member learns the phase from the record.
     pub fn lobby(config: SessionConfig, utc_base_us: i64) -> Session {
         let mut session = Session::new(config, utc_base_us);
         session.phase = Phase::Lobby;
@@ -379,7 +386,70 @@ impl Session {
 
     /// The indications raised since the last call, oldest first (HICD section 6).
     pub fn take_indications(&mut self) -> Vec<Indication> {
+        // Reported here, where the application reads, so no path that changes the session
+        // can change a capability without saying so.
+        let (before, now) = (self.told, self.capabilities());
+        if before != now {
+            self.told = now;
+            self.indications
+                .push(Indication::CapabilitiesChanged { before, now });
+        }
         std::mem::take(&mut self.indications)
+    }
+
+    /// What this device may do now (HICD 4.15), derived afresh on each call. A device whose
+    /// durable store failed is fenced: it can no longer follow the roster, so it may do
+    /// nothing until it is reopened.
+    pub fn capabilities(&self) -> Capabilities {
+        let ready = self.ready() && self.storage_error.is_none();
+        let play = ready && self.phase == Phase::Match;
+        let markers = play && self.markers_ready();
+        Capabilities {
+            publish_pose: ready,
+            send_input: play,
+            show_markers: markers,
+            edit_markers: markers,
+            admit: ready && self.config.leader,
+            sponsor: play && self.policy == Some(AdmissionPolicy::Sponsored),
+            start_match: ready && self.in_lobby() && self.config.leader,
+        }
+    }
+
+    /// Why `send_input` is refused now, or None when it is allowed (HICD 4.15).
+    pub fn why_no_input(&self) -> Option<(Refusal, String)> {
+        if self.capabilities().send_input {
+            return None;
+        }
+        Some(if self.phase == Phase::Closed {
+            let why = format!("the session closed at revision {}", self.revision);
+            (Refusal::SessionClosed, why)
+        } else if self.index().is_none() {
+            let why = format!("this device is {:?}, not a member", self.state);
+            (Refusal::NotMember, why)
+        } else if self.storage_error.is_some() {
+            let why = "the durable store failed and this instance is fenced; read \
+                       Session::storage_error() and stop it"
+                .to_string();
+            (Refusal::NotReady, why)
+        } else if self.in_lobby() {
+            let why = "the session is still a lobby, and a lobby carries avatars but no \
+                       inputs. They unlock when the party leader calls start_match: wait \
+                       for on_capabilities_changed with send_input"
+                .to_string();
+            (Refusal::NotReady, why)
+        } else {
+            let why = "this device is admitted but not yet play-ready; wait for \
+                       on_join_ready"
+                .to_string();
+            (Refusal::NotReady, why)
+        })
+    }
+
+    /// The epoch of the record that reseated the members, or 0 if none has. A transport
+    /// encodes its frames under a second seed from then on, so a frame sent under the
+    /// lobby's seats cannot be read under the new ones.
+    pub fn seat_base(&self) -> u32 {
+        self.seat_base
     }
 
     /// This device's roster index while it is a member.
@@ -1140,7 +1210,14 @@ impl Session {
         };
         self.config.marker_cap = marker_cap;
         let wire = Arc::new(wire.to_vec());
-        self.begin_cell(record.roster, policy, record.capacity, wire, vote);
+        self.begin_cell(
+            record.roster,
+            policy,
+            record.capacity,
+            wire,
+            vote,
+            record.epoch,
+        );
     }
 
     /// Turns this device's lobby into a cell session: the roster becomes the seat order,
@@ -1153,6 +1230,7 @@ impl Session {
         capacity: u32,
         wire: Arc<Vec<u8>>,
         (vote, store): (succession::Succession, Option<succession::storage::Store>),
+        seat_base: u32,
     ) {
         let ids: Vec<u32> = roster.iter().filter_map(|uid| parse_uid(uid)).collect();
         let me = parse_uid(&self.config.uid).unwrap_or(0);
@@ -1178,6 +1256,7 @@ impl Session {
         self.succession = Some(vote);
         self.store = store;
         self.start_failed = false;
+        self.seat_base = seat_base;
         let seat = ids.iter().position(|id| *id == me);
         self.my_index = seat.map(|seat| seat as i32);
         if let Some(seat) = seat {
@@ -1413,8 +1492,8 @@ impl Session {
                 return Err(self.refuse(call, Refusal::Capability, why));
             }
         };
-        let (roster, capacity) = (self.roster.clone(), self.config.capacity);
-        self.begin_cell(roster, policy, capacity, frame.wire.clone(), vote);
+        let (roster, capacity, base) = (self.roster.clone(), self.config.capacity, self.epoch);
+        self.begin_cell(roster, policy, capacity, frame.wire.clone(), vote, base);
         out.push(frame);
         Ok(())
     }
@@ -2063,7 +2142,8 @@ mod tests {
                 .iter()
                 .map(Indication::name)
                 .collect::<Vec<_>>(),
-            ["on_join_ready"]
+            // The capability change follows: pose and inputs gained.
+            ["on_join_ready", "on_capabilities_changed"]
         );
 
         // The catch-up: the three markers, then the barrier. The lane paces itself, so run it
@@ -2091,7 +2171,11 @@ mod tests {
             names.iter().filter(|n| **n == "on_marker_changed").count(),
             3
         );
-        assert_eq!(names.last(), Some(&"on_markers_ready"));
+        // The marker capabilities gained, told last.
+        assert_eq!(
+            names[names.len() - 2..],
+            ["on_markers_ready", "on_capabilities_changed"]
+        );
     }
 
     #[test]

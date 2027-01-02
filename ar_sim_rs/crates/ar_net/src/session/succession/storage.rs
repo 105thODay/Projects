@@ -758,6 +758,7 @@ impl Session {
             record.cells,
         )?;
         session.policy = record.start.and_then(AdmissionPolicy::from_code);
+        session.seat_base = record.epoch;
         session.start_wire = Some(Arc::new(wire));
         session.cell_dir = Some(dir.to_path_buf());
         Ok(session)

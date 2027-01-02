@@ -243,6 +243,48 @@ impl AdmissionPolicy {
     }
 }
 
+/// What this device may do now (HICD 4.15). There is one set, and `Session::capabilities`
+/// derives it on each call from membership, the phase, catch-up and storage health, so it
+/// cannot drift from the session. Every public call checks the same facts and refuses,
+/// with a diagnostic, before it numbers, queues or charges anything. A change in either
+/// direction raises `on_capabilities_changed`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    /// Send this device's avatar state and presence: a play-ready member, lobby included.
+    pub publish_pose: bool,
+    /// `send_input`: a play-ready member once the match has started. A lobby locks it.
+    pub send_input: bool,
+    /// Show the shared markers: the match has started and this device's marker set or
+    /// map is confirmed complete.
+    pub show_markers: bool,
+    /// Place or delete a marker, or request one in a shared-objects session.
+    pub edit_markers: bool,
+    /// `admit_join`: the party leader in a lobby, the leader or writer after it.
+    pub admit: bool,
+    /// `sponsor_join`: a play-ready member of a started session with the sponsored policy.
+    pub sponsor: bool,
+    /// `start_match`: the party leader, while the session is a lobby.
+    pub start_match: bool,
+}
+
+impl Capabilities {
+    /// The names of the capabilities held, for a log line.
+    pub fn names(&self) -> Vec<&'static str> {
+        [
+            (self.publish_pose, "publish_pose"),
+            (self.send_input, "send_input"),
+            (self.show_markers, "show_markers"),
+            (self.edit_markers, "edit_markers"),
+            (self.admit, "admit"),
+            (self.sponsor, "sponsor"),
+            (self.start_match, "start_match"),
+        ]
+        .into_iter()
+        .filter_map(|(held, name)| held.then_some(name))
+        .collect()
+    }
+}
+
 /// How a cell session keeps its shared state (HICD 4.14, Decided 2 January 2027).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CellMode {
@@ -312,8 +354,9 @@ pub enum Indication {
     /// Candidate: the leader's answer. Decided (R14). Built, admission only: a refusal has
     /// no wire form yet.
     Admission(Admission),
-    /// New member: inputs and every control but the marker controls unlock. Decided (D-05).
-    /// Built.
+    /// New member: play-ready. Its avatar state goes out, and in a started session its
+    /// inputs and every control but the marker controls unlock; in a lobby the inputs wait
+    /// for the start (`CapabilitiesChanged`). Decided (D-05). Built.
     JoinReady,
     /// New member: the marker controls unlock. Decided (D-05). Built.
     MarkersReady,
@@ -339,6 +382,12 @@ pub enum Indication {
     SessionCountdown { seconds_left: u32 },
     /// All members: a new writer was confirmed in automatic mode. Manual D-06 stays open.
     LeadershipChanged { leader: Uid },
+    /// This device: what it may do changed, by a gain or a loss. The match start shows
+    /// here as `send_input` gained. Proposed (HICD 4.15). Built.
+    CapabilitiesChanged {
+        before: Capabilities,
+        now: Capabilities,
+    },
     /// All members: close, expiry, or a lost session. Decided (R14, R15). Built, close only.
     SessionDissolved(Dissolved),
     /// All members: a cell was added or a cell's members changed. Proposed (D-19). Not built.
@@ -361,6 +410,7 @@ impl Indication {
             Indication::JoinRequest { .. } => "on_join_request",
             Indication::Admission(_) => "on_admission",
             Indication::JoinReady => "on_join_ready",
+            Indication::CapabilitiesChanged { .. } => "on_capabilities_changed",
             Indication::MarkersReady => "on_markers_ready",
             Indication::RosterChanged { .. } => "on_roster_changed",
             Indication::MemberFreshness { .. } => "on_member_freshness",

@@ -1010,6 +1010,7 @@ pub fn run(args: &Args) -> Result<(), String> {
             "own_frames_dropped": stats.own_dropped,
             "heard_before_admission": stats.before_admission,
             "from_non_members": stats.not_member,
+            "from_other_seating": stats.stale_seating,
             "session": transport.session().map(|s| s.summary()),
             "indications": indications,
             "diagnostics": advised,

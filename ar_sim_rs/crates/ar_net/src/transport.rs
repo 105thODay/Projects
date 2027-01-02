@@ -36,6 +36,10 @@ use crate::session::{kind, Outgoing, Session, MARKER_LOCAL_BASE};
 
 /// Sequences one repair request may name.
 const MAX_REPAIR_LIST: usize = 32;
+/// A cell session started from a lobby reseats its members. From then on every device
+/// derives its codec from the session seed combined with this, so the two seatings cannot
+/// read each other's frames.
+const RESEATED_SEED: u64 = 0x5EA7_ED00_C311_0001;
 /// How far below an owner's newest complete event the search for gaps reaches.
 const GAP_SEARCH: i64 = 512;
 /// An event is resent at most this often, however many ask.
@@ -219,7 +223,9 @@ pub enum Trace {
         c: i64,
     },
     /// A datagram heard. `disposition`: 0 not decoded, 1 applied, 2 heard before
-    /// admission, 3 from a sender that is not a member.
+    /// admission, 3 from a sender that is not a member, 4 sent under the other seating (a
+    /// lobby frame heard after the cell start, or a started member's frame heard in the
+    /// lobby) and dropped.
     Received {
         t_ns: u64,
         sender: i32,
@@ -245,6 +251,8 @@ pub struct Stats {
     pub own_dropped: u64,
     pub before_admission: u64,
     pub not_member: u64,
+    /// Frames dropped because they were sent under the other seating (disposition 4).
+    pub stale_seating: u64,
     pub events_created: u64,
 }
 
@@ -299,6 +307,9 @@ fn draft_sequence(draft: &Draft) -> (i32, i64) {
 pub struct Transport {
     config: TransportConfig,
     codec: CotCodec,
+    /// The codec of the seating this device is not in: the cell session's while it is in
+    /// the lobby (or was never in one), the lobby's after the cell start.
+    other_seating: CotCodec,
     ledger: Ledger,
     session: Option<Session>,
     pub stats: Stats,
@@ -334,6 +345,8 @@ pub struct Transport {
     // What it owes others, and asks of them.
     /// Event sequences heard, by owner: a summary shows which are missing.
     received: Vec<HashSet<i64>>,
+    /// The session's `seat_base` at the last `begin`.
+    seat_base: u32,
     repair_requests: VecDeque<CotMessage>,
     resends: VecDeque<i64>,
     last_resend: HashMap<i64, u64>,
@@ -361,6 +374,8 @@ impl Transport {
     /// With a session, the session decides membership. With none, `fixed_index` does.
     pub fn new(config: TransportConfig, session: Option<Session>) -> Transport {
         let codec = CotCodec::new(WireForm::TakLean, config.participants, config.session_seed);
+        let reseated = config.session_seed ^ RESEATED_SEED;
+        let other_seating = CotCodec::new(WireForm::TakLean, config.participants, reseated);
         let ledger = Ledger::new(
             config.limit_bits,
             config.urgent_reserve_bits,
@@ -373,6 +388,7 @@ impl Transport {
             message,
         });
         Transport {
+            other_seating,
             codec,
             ledger,
             stats: Stats::default(),
@@ -392,6 +408,7 @@ impl Transport {
             recent_inputs: VecDeque::new(),
             copies: VecDeque::new(),
             received: vec![HashSet::new(); config.participants],
+            seat_base: 0,
             repair_requests: VecDeque::new(),
             resends: VecDeque::new(),
             last_resend: HashMap::new(),
@@ -793,6 +810,16 @@ impl Transport {
         let decode_ns = stopwatch.elapsed().as_nanos();
         let message = match decoded {
             Ok(message) => message,
+            // A frame of the other seating: recognized, counted and dropped.
+            Err(_) if self.other_seating.decode(wire).is_ok() => {
+                self.stats.stale_seating += 1;
+                let mut record = undecoded(stopwatch.elapsed().as_nanos());
+                if let Trace::Received { disposition, .. } = &mut record {
+                    *disposition = 4;
+                }
+                self.trace.push(record);
+                return;
+            }
             Err(error) => {
                 self.stats.decode_failures += 1;
                 self.trace.push(undecoded(decode_ns));
@@ -924,6 +951,17 @@ impl Transport {
         let index = session.index();
         self.epoch = session.epoch() as i32;
         self.ready = session.ready();
+        // A cell start reseats the members, and a roster index means another device from
+        // then on. Frames carry no roster epoch of their own, so the seating is told by
+        // the codec's seed: this device now encodes and decodes under the second seed,
+        // and keeps the lobby's codec only to recognize a frame it must drop. What it
+        // heard under the lobby's seats says nothing about the new ones.
+        if self.seat_base != session.seat_base() {
+            self.seat_base = session.seat_base();
+            std::mem::swap(&mut self.codec, &mut self.other_seating);
+            self.received.iter_mut().for_each(HashSet::clear);
+            self.repair_requests.clear();
+        }
         if let Some((active, standby)) = self.config.authority_headroom {
             let seats = session.voter_mask().unwrap_or(0);
             let seated = index.is_some_and(|i| (0..64).contains(&i) && seats & (1 << i) != 0);
@@ -1029,9 +1067,10 @@ impl Transport {
     }
 
     /// One urgent input a person made at `onset_ns`: three copies from this opportunity,
-    /// owed to every member inside 100 ms of the onset. Returns its sequence. Refused with
-    /// `NOT_READY` before this device is play-ready, and with `LEDGER_FULL` when the urgent
-    /// reserve's inputs for this rolling second are spent: the caller tries again.
+    /// owed to every member inside 100 ms of the onset. Returns its sequence. Refused as
+    /// `Session::why_no_input` says (`NOT_READY` in a lobby or before play-readiness,
+    /// `NOT_MEMBER`, `SESSION_CLOSED`), and with `LEDGER_FULL` when the urgent reserve's
+    /// inputs for this rolling second are spent: the caller tries again.
     pub fn send_input(
         &mut self,
         onset_ns: u64,
@@ -1040,17 +1079,16 @@ impl Transport {
         fix: Fix,
     ) -> Result<i64, Refusal> {
         self.clock_ns = self.clock_ns.max(t_ns);
-        if !self.ready {
-            let state = self.session.as_ref().map(|session| session.state);
-            self.advise("send_input", Some(Refusal::NotReady), || {
+        // The session decides, before anything is numbered, queued or charged.
+        let refused = self.session.as_ref().and_then(Session::why_no_input);
+        if let Some((refusal, why)) = refused {
+            self.advise("send_input", Some(refusal), || {
                 format!(
-                    "send_input refused ({}): this device is not play-ready (session state \
-                     {state:?}). Inputs unlock at on_join_ready; an input made before then \
-                     is not queued.",
-                    Refusal::NotReady.meaning()
+                    "send_input refused ({}): {why}. An input made now is not queued.",
+                    refusal.meaning()
                 )
             });
-            return Err(Refusal::NotReady);
+            return Err(refusal);
         }
         while self
             .recent_inputs

@@ -11,7 +11,7 @@ a port changes no result.
 | `sim_rng` | The simulator's nine MT19937-64 streams and their portable draws | forbidden |
 | `cpp_reference` | Test only: the C++ codec and the C library behind a C shim, for differential tests | the foreign calls |
 | `tak_oracle` | Test only: `prost` types from the official TAK .proto files | none |
-| `ar_net` | Session control, rolling ledger, [automatic writer succession](experiments/automatic_succession/), [persistent voting](experiments/persistent_voters/) and [automatic seat replacement](experiments/voter_replacement/) | safe Rust |
+| `ar_net` | Session control, rolling ledger, [automatic writer succession](experiments/automatic_succession/), [persistent voting](experiments/persistent_voters/), [automatic seat replacement](experiments/voter_replacement/) and [persistent shared points](experiments/shared_objects/) | safe Rust |
 | `ar_device` | The on-phone half of the Android harness (`android/`): L6 codec conformance and performance, L4–L5 live multicast sessions per the Network Layer ICD | forbidden |
 | `cot_draft` | L6 encoding of the draft kinds the reference codec does not carry: L5 session record, authority, join request, snapshot barrier and catch-up request, plus L7 marker delete | forbidden |
 

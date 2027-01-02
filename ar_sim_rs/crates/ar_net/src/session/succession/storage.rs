@@ -7,6 +7,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8] = b"ARVOTE01";
+const OBJECTS: &[u8] = b"ARVOTE03";
+const ROTATING: &[u8] = b"ARVOTE02";
 const LIMIT: u64 = 16 * 1024 * 1024;
 const BLOCK: u64 = 1024;
 
@@ -34,7 +36,7 @@ type Identity = (u32, u32, Vec<u32>, u32, usize);
 type Record = (u64, u32, bool, u64, Vec<u32>);
 type Snapshot = (
     Identity,
-    Vec<(u64, u8, Record)>,
+    Vec<(u64, u64, Record)>,
     u64,
     Option<(u64, Record)>,
     u64,
@@ -49,6 +51,8 @@ fn record(d: &Decision) -> Record {
 
 fn decision((term, epoch, closed, departed, roster): Record) -> Decision {
     Decision {
+        edit: None,
+        seats: VOTERS,
         term,
         epoch,
         closed,
@@ -135,7 +139,36 @@ impl Store {
             self.state_limit,
             self.left,
         );
-        let bytes = serde_json::to_vec(&snapshot)?;
+        // Keep fixed-seat ARVOTE01 byte compatible. V2 binds the cell map
+        // and a parallel seat mask for every revision and staged value.
+        let (magic, bytes) = if let Some(objects) = &s.objects {
+            let rot = s.rotation.as_ref().ok_or_else(invalid)?;
+            let meta = |d: &Decision| (d.seats, d.edit.map(|op| op.to_string()));
+            let revisions: Vec<_> = s.history.iter().map(|(_, _, d)| meta(d)).collect();
+            let accepted = s.accepted.as_ref().map(|(_, d)| meta(d));
+            let intent = objects.intent.map(|op| op.to_string());
+            (
+                OBJECTS,
+                serde_json::to_vec(&(
+                    snapshot,
+                    rot.cells,
+                    revisions,
+                    accepted,
+                    objects.sequence,
+                    objects.boot,
+                    intent,
+                ))?,
+            )
+        } else if let Some(rot) = &s.rotation {
+            let masks: Vec<_> = s.history.iter().map(|(_, _, d)| d.seats).collect();
+            let pending = s.accepted.as_ref().map(|(_, d)| d.seats);
+            (
+                ROTATING,
+                serde_json::to_vec(&(snapshot, rot.cells, masks, pending))?,
+            )
+        } else {
+            (MAGIC, serde_json::to_vec(&snapshot)?)
+        };
         if bytes.len() as u64 + 12 > LIMIT {
             return Err(io::Error::other("authority snapshot size limit"));
         }
@@ -148,7 +181,7 @@ impl Store {
             Err(e) => return Err(e),
         }
         let mut f = File::create_new(&tmp)?;
-        f.write_all(MAGIC)?;
+        f.write_all(magic)?;
         f.write_all(&crc32fast::hash(&bytes).to_le_bytes())?;
         f.write_all(&bytes)?;
         self.boundary(Boundary::FileSync)?;
@@ -168,14 +201,66 @@ impl Store {
             .take(LIMIT + 1)
             .read_to_end(&mut bytes)?;
         if bytes.len() as u64 > LIMIT
-            || !bytes.starts_with(MAGIC)
+            || !bytes.starts_with(if s.objects.is_some() {
+                OBJECTS
+            } else if s.rotation.is_some() {
+                ROTATING
+            } else {
+                MAGIC
+            })
             || bytes.len() < 12
             || bytes[8..12] != crc32fast::hash(&bytes[12..]).to_le_bytes()
         {
             return Err(invalid());
         }
-        let (identity, history, promised, accepted, highest, serial_limit, state_limit, left): Snapshot =
-            serde_json::from_slice(&bytes[12..]).map_err(|_| invalid())?;
+        type Meta = (u64, Option<String>);
+        type ObjectSnapshot = (
+            Snapshot,
+            u8,
+            Vec<Meta>,
+            Option<Meta>,
+            i64,
+            u64,
+            Option<String>,
+        );
+        let (snapshot, masks, pending) = if let Some(objects) = &mut s.objects {
+            let (snap, cells, revisions, accepted, sequence, boot, intent): ObjectSnapshot =
+                serde_json::from_slice(&bytes[12..]).map_err(|_| invalid())?;
+            if Some(cells) != s.rotation.as_ref().map(|r| r.cells)
+                || revisions.len() != snap.1.len()
+                || accepted.is_some() != snap.3.is_some()
+                || sequence < 0
+            {
+                return Err(invalid());
+            }
+            objects.sequence = sequence;
+            objects.boot = boot;
+            objects.intent = intent
+                .map(|v| v.parse())
+                .transpose()
+                .map_err(|_| invalid())?;
+            (snap, revisions, accepted)
+        } else if let Some(rot) = &s.rotation {
+            let (snap, cells, masks, pending): (Snapshot, u8, Vec<u64>, Option<u64>) =
+                serde_json::from_slice(&bytes[12..]).map_err(|_| invalid())?;
+            if cells != rot.cells
+                || masks.len() != snap.1.len()
+                || pending.is_some() != snap.3.is_some()
+            {
+                return Err(invalid());
+            }
+            (
+                snap,
+                masks.into_iter().map(|x| (x, None)).collect(),
+                pending.map(|x| (x, None)),
+            )
+        } else {
+            let snap: Snapshot = serde_json::from_slice(&bytes[12..]).map_err(|_| invalid())?;
+            let masks = vec![(VOTERS, None); snap.1.len()];
+            (snap, masks, None)
+        };
+        let (identity, history, promised, accepted, highest, serial_limit, state_limit, left) =
+            snapshot;
         if self.identity != identity
             || highest < 64
             || highest < promised
@@ -185,12 +270,19 @@ impl Store {
             return Err(invalid());
         }
         let capacity = identity.3;
-        for (ballot, voters, value) in history {
-            let value = decision(value);
+        for ((ballot, voters, value), (seats, op)) in history.into_iter().zip(masks) {
+            let value = Decision {
+                edit: op.map(|v| v.parse()).transpose().map_err(|_| invalid())?,
+                seats,
+                ..decision(value)
+            };
             if ballot > highest || !s.valid_commit(ballot, voters, &value, capacity) {
                 return Err(invalid());
             }
             s.committed = value.clone();
+            if let Some(edit) = s.committed.edit.take() {
+                s.objects.as_mut().ok_or_else(invalid)?.apply(edit);
+            }
             s.history.push((ballot, voters, value));
         }
         let me = s
@@ -208,15 +300,34 @@ impl Store {
             return Err(invalid());
         }
         if let Some((b, d)) = accepted {
-            let d = decision(d);
+            let (seats, op) = pending.unwrap_or((VOTERS, None));
+            let d = Decision {
+                seats,
+                edit: op.map(|v| v.parse()).transpose().map_err(|_| invalid())?,
+                ..decision(d)
+            };
+            // A prospective voter can hold an install without having voted.
+            let staging = !s.voter(me) && d.seats & !s.committed.seats == 1 << me;
             if b <= s.committed.term
-                || b > promised
+                || b > highest
+                || (!staging && b > promised)
                 || !s.member(owner(b))
                 || !s.valid(&d, capacity, b)
             {
                 return Err(invalid());
             }
             s.accepted = Some((b, d));
+        }
+        if let Some(o) = &s.objects {
+            if o.intent.is_some_and(|op| {
+                usize::from(op.actor) != me || (op.point.is_some() && op.item.sequence > o.sequence)
+            }) || o
+                .items
+                .keys()
+                .any(|id| id.owner == me as i32 && id.sequence > o.sequence)
+            {
+                return Err(invalid());
+            }
         }
         s.promised = promised;
         s.highest = highest;
@@ -244,10 +355,79 @@ impl Session {
         dir: impl AsRef<Path>,
         startup: Startup,
     ) -> io::Result<Self> {
+        Self::open_store(config, utc_base_us, initial, now, dir, startup, None)
+    }
+
+    /// As durable_succession, with automatic same-cell replacements.
+    /// Cell assignment is permanent roster index modulo cells (1 through 8).
+    pub fn rotating_succession(
+        config: SessionConfig,
+        utc_base_us: i64,
+        initial: &[Uid],
+        now: u64,
+        dir: impl AsRef<Path>,
+        startup: Startup,
+        cells: u8,
+    ) -> io::Result<Self> {
+        if !(1..=8).contains(&cells) || cells as usize > initial.len() {
+            return Err(invalid());
+        }
+        Self::open_store(
+            config,
+            utc_base_us,
+            initial,
+            now,
+            dir,
+            startup,
+            Some((cells, false)),
+        )
+    }
+
+    /// A new rotating session with quorum-ordered point markers and tombstones.
+    /// All peers must agree on the original cell map and retained-item budget.
+    pub fn shared_objects(
+        config: SessionConfig,
+        utc_base_us: i64,
+        initial: &[Uid],
+        now: u64,
+        dir: impl AsRef<Path>,
+        startup: Startup,
+        cells: u8,
+    ) -> io::Result<Self> {
+        if !(1..=8).contains(&cells)
+            || cells as usize > initial.len()
+            || !(1..=50).contains(&config.marker_cap)
+        {
+            return Err(invalid());
+        }
+        Self::open_store(
+            config,
+            utc_base_us,
+            initial,
+            now,
+            dir,
+            startup,
+            Some((cells, true)),
+        )
+    }
+
+    fn open_store(
+        config: SessionConfig,
+        utc_base_us: i64,
+        initial: &[Uid],
+        now: u64,
+        dir: impl AsRef<Path>,
+        startup: Startup,
+        cells: Option<(u8, bool)>,
+    ) -> io::Result<Self> {
         let mut session =
             Self::with_succession(config, utc_base_us, initial, now).map_err(|_| invalid())?;
         let me = session.index().ok_or_else(invalid)? as usize;
         let s = session.succession.as_mut().unwrap();
+        s.rotation = cells.map(|(n, _)| replacement::Rotation::new(n, initial.len(), now));
+        if matches!(cells, Some((_, true))) {
+            s.objects = Some(objects::Objects::new(session.config.marker_cap));
+        }
         let identity = (
             session.config.session,
             initial[me].0,
@@ -288,6 +468,12 @@ impl Session {
             }
         }
         session.store = Some(store);
+        if startup == Startup::Resume {
+            session.reconcile_intent();
+            session.resumed(me, now)?;
+        } else if session.ready() {
+            session.objects_ready();
+        }
         Ok(session)
     }
 

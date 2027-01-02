@@ -35,6 +35,8 @@ fn roster() -> Vec<Uid> {
 }
 fn closed() -> Decision {
     Decision {
+        edit: None,
+        seats: 31,
         term: 64,
         epoch: 1,
         roster: (0..8).collect(),
@@ -45,6 +47,8 @@ fn closed() -> Decision {
 fn input(peer: &mut Session, sender: u32, b: u64, action: Action) -> Vec<Action> {
     let mut out = vec![];
     let msg = Draft::Authority(Authority {
+        marker_limit: peer.object_limit(),
+        cells: peer.rotation_cells(),
         session: 54321,
         sender,
         revision: 2,
@@ -361,6 +365,7 @@ fn replayed_election_cannot_activate_a_stale_writer() {
     drop(dir.open(1, Startup::Create).unwrap());
     let mut p = dir.open(1, Startup::Resume).unwrap();
     let decision = Decision {
+        seats: 31,
         term: 129,
         closed: false,
         ..closed()
@@ -387,4 +392,255 @@ fn replayed_election_cannot_activate_a_stale_writer() {
         }))
     )));
     assert!(!p.is_leader());
+}
+
+#[test]
+fn staged_replacement_syncs_before_reply_but_cannot_vote_until_commit() {
+    let d = Decision {
+        seats: 47,
+        closed: false,
+        ..closed()
+    };
+    for point in [
+        Boundary::Write,
+        Boundary::FileSync,
+        Boundary::Rename,
+        Boundary::DirectorySync,
+        Boundary::Reply,
+    ] {
+        let dir = Temp::new();
+        let open = |start, cells| {
+            Session::rotating_succession(config(5), 0, &roster(), 0, &dir.0, start, cells)
+        };
+        let mut p = open(Startup::Create, 1).unwrap();
+        p.store.as_mut().unwrap().fail = Some(point);
+        assert!(input(&mut p, 0, 128, Action::Install(d.clone())).is_empty());
+        assert!(p.storage_error().is_some());
+        drop(p);
+        assert!(open(Startup::Resume, 2).is_err());
+        assert!(dir.open(5, Startup::Resume).is_err());
+        let mut p = open(Startup::Resume, 1).unwrap();
+        assert_eq!(p.voter_mask(), Some(31));
+        assert!(input(&mut p, 0, 192, Action::Prepare).is_empty());
+        assert_eq!(
+            input(&mut p, 0, 128, Action::Install(d.clone())),
+            [Action::Installed]
+        );
+        assert_eq!(
+            input(&mut p, 0, 128, Action::Install(d.clone())),
+            [Action::Installed]
+        );
+        assert_eq!(
+            p.authority_writes(),
+            u64::from(!matches!(point, Boundary::DirectorySync | Boundary::Reply))
+        );
+        assert!(input(&mut p, 0, 128, Action::Accept(d.clone())).is_empty());
+        input(
+            &mut p,
+            0,
+            128,
+            Action::Commit {
+                voters: 39,
+                value: d.clone(),
+            },
+        );
+        drop(p);
+        let mut p = open(Startup::Resume, 1).unwrap();
+        assert_eq!(p.voter_mask(), Some(47));
+        let mut frames = vec![];
+        p.on_authority(
+            Authority {
+                marker_limit: 0,
+                session: 54321,
+                sender: 0,
+                revision: 3,
+                ballot: 192,
+                cells: 1,
+                action: Action::Prepare,
+                time_us: 0,
+            },
+            0,
+            &mut frames,
+        );
+        assert_eq!(frames.len(), 1);
+        assert_eq!(p.authority_writes(), 1);
+    }
+}
+
+#[test]
+fn seat_change_requires_three_old_votes_and_the_exact_alternate() {
+    let dir = Temp::new();
+    let mut p =
+        Session::rotating_succession(config(2), 0, &roster(), 0, &dir.0, Startup::Create, 2)
+            .unwrap();
+    // Replace index 4 with 6. Both are in cell 0.
+    let d = Decision {
+        seats: 79,
+        closed: false,
+        ..closed()
+    };
+    for (voters, value) in [
+        (7, d.clone()),   // no alternate
+        (67, d.clone()),  // only two current voters
+        (103, d.clone()), // extraneous index 5
+        (
+            39,
+            Decision {
+                seats: 47,
+                ..d.clone()
+            },
+        ), // cross-cell
+        (
+            103,
+            Decision {
+                seats: 103,
+                ..d.clone()
+            },
+        ), // two swaps
+        (
+            71,
+            Decision {
+                term: 129,
+                ..d.clone()
+            },
+        ),
+        (
+            71,
+            Decision {
+                closed: true,
+                ..d.clone()
+            },
+        ),
+        (
+            71,
+            Decision {
+                epoch: 2,
+                departed: 8,
+                ..d.clone()
+            },
+        ),
+    ] {
+        input(&mut p, 0, 192, Action::Commit { voters, value });
+        assert_eq!(p.revision, 1);
+    }
+    input(
+        &mut p,
+        0,
+        192,
+        Action::Commit {
+            voters: 71,
+            value: d,
+        },
+    );
+    assert_eq!(p.voter_mask(), Some(79));
+    assert_eq!(p.revision, 2);
+}
+
+#[test]
+fn incoming_voter_cannot_supply_third_old_vote_or_forge_install_for_another() {
+    let dir = Temp::new();
+    let mut p =
+        Session::rotating_succession(config(0), 0, &roster(), 0, &dir.0, Startup::Create, 1)
+            .unwrap();
+    let d = Decision {
+        seats: 47,
+        closed: false,
+        ..closed()
+    };
+    p.propose(d.clone(), 0, &mut vec![]).unwrap();
+    input(&mut p, 1, 128, Action::Promise(None));
+    assert!(input(&mut p, 5, 128, Action::Promise(None)).is_empty());
+    assert_eq!(
+        input(&mut p, 2, 128, Action::Promise(None)),
+        [Action::Install(d.clone())]
+    );
+    assert!(input(&mut p, 6, 128, Action::Installed).is_empty());
+    assert!(input(&mut p, 5, 64, Action::Installed).is_empty());
+    assert_eq!(
+        input(&mut p, 5, 128, Action::Installed),
+        [Action::Accept(d.clone())]
+    );
+    input(&mut p, 1, 128, Action::Accepted);
+    assert!(input(&mut p, 5, 128, Action::Accepted).is_empty());
+    assert_eq!(p.voter_mask(), Some(31));
+    assert_eq!(
+        input(&mut p, 2, 128, Action::Accepted),
+        [Action::Commit {
+            voters: 39,
+            value: d
+        }]
+    );
+    assert_eq!(p.voter_mask(), Some(47));
+    assert!(!p.is_leader());
+}
+
+#[test]
+fn object_intent_and_learned_record_survive_only_published_writes() {
+    use cot_draft::authority::{MarkerEdit, MarkerPoint};
+    let point = MarkerPoint {
+        frame: 1,
+        xyz_mm: [10, 20, -30],
+        style: 2,
+    };
+    let op = MarkerEdit {
+        actor: 0,
+        item: ItemId {
+            owner: 0,
+            sequence: 1,
+        },
+        point: Some(point),
+    };
+    for boundary in [
+        Boundary::Write,
+        Boundary::FileSync,
+        Boundary::Rename,
+        Boundary::DirectorySync,
+        Boundary::Reply,
+    ] {
+        let published = matches!(boundary, Boundary::DirectorySync | Boundary::Reply);
+        for local in [false, true] {
+            let dir = Temp::new();
+            let id = if local { 0 } else { 1 };
+            let open = |mode| {
+                Session::shared_objects(config(id), 0, &roster(), 0, &dir.0, mode, 1).unwrap()
+            };
+            let mut p = open(Startup::Create);
+            p.store.as_mut().unwrap().fail = Some(boundary);
+            if local {
+                assert!(p.request_marker(point).is_err());
+            } else {
+                let value = Decision {
+                    closed: false,
+                    edit: Some(op),
+                    ..closed()
+                };
+                assert!(input(&mut p, 0, 128, Action::Commit { voters: 7, value }).is_empty());
+            }
+            assert!(p.storage_error().is_some());
+            assert!(p.shared_snapshot().is_none());
+            assert_eq!(p.retained_count(), 0);
+            let mut out = vec![];
+            p.tick(100 * MS, &mut out);
+            assert!(out.is_empty());
+            drop(p);
+            let p = open(Startup::Resume);
+            assert_eq!(p.pending_marker(), (published && local).then_some(op));
+            assert_eq!(
+                p.object_records().unwrap().get(&op.item),
+                (published && !local).then_some(&op)
+            );
+            assert!(p.shared_snapshot().is_none());
+            drop(p);
+            assert!(Session::rotating_succession(
+                config(id),
+                0,
+                &roster(),
+                0,
+                &dir.0,
+                Startup::Resume,
+                1
+            )
+            .is_err());
+        }
+    }
 }

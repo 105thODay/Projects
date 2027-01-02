@@ -2,7 +2,11 @@
 //!
 //! The default session has a fixed writer. Session::with_succession starts from an
 //! agreed roster and confirms each session revision with three of five voters.
-//! In both modes one leader creates the session, admits candidates, readmits a returning member at its old
+//! Durable voting disables the original marker path. With Session::shared_objects,
+//! edits occupy authority revisions and a restarted peer waits for the writer
+//! before exposing shared_snapshot. The barrier below applies to volatile mode.
+//!
+//! In volatile sessions one leader creates the session, admits candidates, readmits a returning member at its old
 //! index, marks a member departed when it drops its own track, relays the retained set to every
 //! newcomer (tombstones first, then markers, then a snapshot barrier) on the catch-up lane, and
 //! closes the session. Every member keeps the retained set: live markers and tombstones, at most
@@ -320,7 +324,7 @@ impl Session {
 
     /// The marker controls are unlocked (HICD `on_markers_ready`).
     pub fn markers_ready(&self) -> bool {
-        self.ready() && self.markers_ready && self.store.is_none()
+        self.ready() && (self.objects_synced() || (self.markers_ready && self.store.is_none()))
     }
 
     /// Left on purpose: the caller sends this device's own track with stale before start.
@@ -350,17 +354,35 @@ impl Session {
 
     /// Live markers and tombstones together: what the cap limits.
     pub fn retained_count(&self) -> usize {
-        self.markers.len() + self.tombstones.len()
+        self.object_records()
+            .map_or(self.markers.len() + self.tombstones.len(), BTreeMap::len)
     }
 
     /// The markers a member may still delete.
     pub fn live_markers(&self) -> Vec<ItemId> {
+        if let Some(items) = self.object_records() {
+            if !self.markers_ready() {
+                return Vec::new();
+            }
+            return items
+                .values()
+                .filter(|m| m.point.is_some())
+                .map(|m| m.item)
+                .collect();
+        }
         self.markers.keys().copied().collect()
     }
 
-    /// A digest of the retained set (FNV-1a over its item names), so the analysis can check
-    /// that every member ended with the same one.
+    /// Diagnostic digest of retained state. V3 includes the complete current records
+    /// in key order. Legacy sessions use FNV-1a over item names.
     pub fn digest(&self) -> String {
+        if let Some(records) = self.object_records() {
+            let mut crc = crc32fast::Hasher::new();
+            for op in records.values() {
+                crc.update(format!("{op};").as_bytes());
+            }
+            return format!("objects-{:08x}", crc.finalize());
+        }
         let live = self.markers.keys().map(|item| format!("m{item};"));
         let dead = self.tombstones.keys().map(|item| format!("t{item};"));
         let hash = live
@@ -375,11 +397,15 @@ impl Session {
     /// The run's outcome on this device, for the harness's report.
     pub fn summary(&self) -> serde_json::Value {
         let c = &self.counters;
+        let live = self.object_records().map_or(self.markers.len(), |items| {
+            items.values().filter(|m| m.point.is_some()).count()
+        });
         serde_json::json!({
             "role": if self.config.leader { "leader" } else { "member" },
             "uid": self.config.uid,
             "leader_uid": self.leader_uid,
             "writer_term": self.writer_term(),
+            "voter_mask":self.voter_mask(),
             "authority_pending": self.authority_pending(),
             "durable": self.store.is_some(),
             "authority_writes": self.authority_writes(),
@@ -390,8 +416,10 @@ impl Session {
             "revision": self.revision,
             "roster": self.roster,
             "departed": self.departed,
-            "live_markers": self.markers.len(),
-            "tombstones": self.tombstones.len(),
+            "live_markers":live,
+            "marker_pending":self.pending_marker().is_some(),
+            "markers_ready":self.markers_ready(),
+            "tombstones":self.retained_count()-live,
             "retained_digest": self.digest(),
             "admissions": c.admissions,
             "readmissions": c.readmissions,
@@ -918,6 +946,9 @@ impl Session {
 
     /// The caller built and sent the marker `may_place` allowed.
     pub fn placed(&mut self, item: ItemId, wire: &[u8]) {
+        if self.store.is_some() {
+            return;
+        }
         self.counters.markers_placed += 1;
         self.on_marker(item, wire);
     }
@@ -930,6 +961,9 @@ impl Session {
     /// HICD 5.3 `delete_marker`. Builds this member's delete of `target`, applies it locally,
     /// and returns it to send.
     pub fn delete_marker(&mut self, target: ItemId, t_ns: u64) -> Result<Outgoing, Refusal> {
+        if self.object_limit() != 0 {
+            return Err(Refusal::Capability);
+        }
         let Some(deleter) = self.index() else {
             return Err(Refusal::NotMember);
         };

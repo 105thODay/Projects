@@ -7,6 +7,8 @@
 //! | Join request | `t-x-ar-j` | `arj`, plus binary contact and takv presence | L5 |
 //! | Snapshot barrier | `t-x-ar-b` | `arb` | L5 |
 //! | Catch-up request | `t-x-ar-q` | `arq` | L5 |
+//! | Persistent markers | t-x-ar-v3 | arv | L5 |
+//! | Durable seat replacement | t-x-ar-v2 | arv | L5 |
 //! | Session authority | t-x-ar-v | arv | L5 |
 //! | Marker delete | `t-x-d-d` | `link`, `__forcedelete`, `ard` | L7 |
 //!
@@ -559,8 +561,15 @@ pub fn encode(draft: &Draft) -> Vec<u8> {
 
 // ----------------------------------------------------------------------------- decode
 
-const DRAFT_TYPES: [&str; 6] = [
-    "t-x-ar-v", "t-x-ar-m", "t-x-ar-j", "t-x-ar-b", "t-x-ar-q", "t-x-d-d",
+const DRAFT_TYPES: [&str; 8] = [
+    "t-x-ar-v",
+    "t-x-ar-v2",
+    "t-x-ar-v3",
+    "t-x-ar-m",
+    "t-x-ar-j",
+    "t-x-ar-b",
+    "t-x-ar-q",
+    "t-x-d-d",
 ];
 
 /// Decodes a draft kind, or returns [`DecodeError::NotDraft`] for anything else.
@@ -615,7 +624,25 @@ pub fn decode(wire: &[u8]) -> Result<Draft, DecodeError> {
         text.split(',').map(|n| number(n, "list entry")).collect()
     };
     match kind.as_str() {
-        "t-x-ar-v" => Ok(Draft::Authority(Authority {
+        "t-x-ar-v" | "t-x-ar-v2" | "t-x-ar-v3" => Ok(Draft::Authority(Authority {
+            marker_limit: if kind == "t-x-ar-v3" {
+                let limit = number(&get("arv", "limit")?, "marker cap")?;
+                if !(1..=50).contains(&limit) {
+                    return Err(DecodeError::Malformed("invalid marker cap".into()));
+                }
+                limit
+            } else {
+                0
+            },
+            cells: if kind == "t-x-ar-v" {
+                0
+            } else {
+                let n = number(&get("arv", "cells")?, "cells")?;
+                if !(1..=8).contains(&n) {
+                    return Err(DecodeError::Malformed("invalid cell count".into()));
+                }
+                n
+            },
             session: hex8(&get("arv", "s")?, "session")?,
             sender: hex8(&get("arv", "sd")?, "sender")?,
             revision: number(&get("arv", "r")?, "revision")?,

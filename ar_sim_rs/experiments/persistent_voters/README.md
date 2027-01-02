@@ -57,7 +57,7 @@ The peak is the largest rolling one-second charge among processes that completed
 
 ## Scope and next checks
 
-- This opt-in Unix prototype assumes trusted peers, one private store per original member and durable local storage. CRC32 detects accidental damage. It cannot authenticate participants, detect rollback to a valid old snapshot or stop concurrent clones on other devices. No voter replacement or migration from live volatile sessions is provided.
+- This opt-in Unix prototype assumes trusted peers, one private store per original member and durable local storage. CRC32 detects accidental damage. It cannot authenticate participants, detect rollback to a valid old snapshot or stop concurrent clones on other devices. This mode keeps seats fixed. New sessions may opt into [automatic voter replacement](../voter_replacement/). Live migration is unsupported.
 - Live poses can resume from the last locally known membership while synchronization is pending. The device disables application events, marker creation and deletion. There is no restoration of retained objects, application events or spatial anchors. Do not mix this mode with a marker-bearing session.
 - Each change synchronously rewrites the history on the session thread. The 16 MiB limit stops further writes. Measure write latency, flash wear and pose jitter on the target, then evaluate compaction that preserves enough history for returning peers.
 - These runs use single-host multicast loopback. Test power cuts across the actual storage stack, then delayed and asymmetric radio links, before drawing field reliability conclusions.

@@ -7,6 +7,8 @@ const GRACE: u64 = 200 * MS;
 
 pub(super) struct Rotation {
     pub cells: u8,
+    #[cfg(feature = "recovery-load")]
+    pub(super) freeze_seats: bool,
     pub initial: usize,
     start: u64,
     next: u64,
@@ -18,6 +20,8 @@ impl Rotation {
     pub(super) fn new(cells: u8, initial: usize, now: u64) -> Self {
         Self {
             cells,
+            #[cfg(feature = "recovery-load")]
+            freeze_seats: false,
             initial,
             start: now,
             next: now,
@@ -120,6 +124,10 @@ impl Session {
     pub(super) fn replace_missing(&mut self, me: usize, now: u64, out: &mut Vec<Outgoing>) {
         let s = self.succession.as_ref().unwrap();
         let Some(rot) = &s.rotation else { return };
+        #[cfg(feature = "recovery-load")]
+        if rot.freeze_seats {
+            return;
+        }
         if now.saturating_sub(rot.start) < 1000 * MS {
             return;
         }

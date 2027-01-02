@@ -7,6 +7,9 @@
 //! rolling ledger first. The receiver thread decodes everything it hears, finds gaps from
 //! summaries and asks for repair.
 //!
+//! With feature recovery-load, fresh shared-object loopback trials can use
+//! trial_start_us and trial_inputs_ms. See experiments/recovery_load.
+//!
 //! Two modes:
 //!
 //!   fixed     `id=<i> n=<n>`: every device holds its index from the start; no L5 messages.
@@ -83,7 +86,12 @@ enum Mode {
     Session(SessionArgs),
 }
 
+#[cfg(feature = "recovery-load")]
+mod trial;
+
 struct Config {
+    #[cfg(feature = "recovery-load")]
+    trial: Option<trial::Plan>,
     mode: Mode,
     group: SocketAddrV4,
     iface: Ipv4Addr,
@@ -249,6 +257,8 @@ impl Config {
             return Err("cell must be below cells, and the cell groups must fit above the session group's last octet".into());
         }
         let config = Config {
+            #[cfg(feature = "recovery-load")]
+            trial: trial::Plan::parse(args, &mode, iface, duration_ns)?,
             mode,
             group,
             iface,
@@ -350,6 +360,8 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 
 /// What the receiver hands the main loop.
 enum Action {
+    #[cfg(feature = "recovery-load")]
+    Publish(i32, i64),
     RequestRepair {
         owner: i32,
         missing: Vec<i64>,
@@ -605,6 +617,8 @@ struct ReceiveReport {
 }
 
 struct Receiver {
+    #[cfg(feature = "recovery-load")]
+    erase: Option<u8>,
     socket: UdpSocket,
     codec: CotCodec,
     uid: String,
@@ -621,6 +635,8 @@ impl Receiver {
     fn run(mut self) -> std::io::Result<ReceiveReport> {
         let (blackout_ns, every_ns, warmup_ns) = self.blackout;
         let mut buffer = vec![0u8; 2048];
+        #[cfg(feature = "recovery-load")]
+        let mut erased = HashMap::new();
         let mut received: Vec<HashSet<i64>> = vec![HashSet::new(); self.participants];
         let mut report = ReceiveReport {
             frames: 0,
@@ -750,7 +766,23 @@ impl Receiver {
             }
             match message.kind {
                 MessageKind::Event => {
+                    #[cfg(feature = "recovery-load")]
+                    if let Some(limit) = self.erase {
+                        let count = erased.entry((owner, message.sequence)).or_insert(0u8);
+                        if *count < limit {
+                            *count += 1;
+                            writeln!(self.log, "X,{t_ns},{owner},{}", message.sequence)?;
+                            continue;
+                        }
+                    }
+                    #[cfg(not(feature = "recovery-load"))]
                     received[owner as usize].insert(message.sequence);
+                    #[cfg(feature = "recovery-load")]
+                    let fresh = received[owner as usize].insert(message.sequence);
+                    #[cfg(feature = "recovery-load")]
+                    if self.erase.is_some() && !marker && fresh {
+                        let _ = self.actions.send(Action::Publish(owner, message.sequence));
+                    }
                     if marker {
                         let _ = self.actions.send(Action::Marker {
                             item: ItemId {
@@ -799,6 +831,8 @@ impl Receiver {
 }
 
 struct Sender {
+    #[cfg(feature = "recovery-load")]
+    trial_clock: Option<Instant>,
     socket: UdpSocket,
     group: SocketAddr,
     /// The cell's group, and whether the next frame goes there and not to the session group.
@@ -831,6 +865,11 @@ impl Sender {
         wire: &[u8],
         encode_ns: u128,
     ) -> std::io::Result<bool> {
+        // A synchronous checkpoint may have blocked the session thread since tick start.
+        #[cfg(feature = "recovery-load")]
+        let t_ns = self
+            .trial_clock
+            .map_or(t_ns, |start| start.elapsed().as_nanos() as u64);
         let bits = self.bits(wire);
         // Keep space for authority messages inside the existing state/control
         // allocation. Only actual transmitted bits are ever charged.
@@ -929,6 +968,10 @@ pub fn run(args: &Args) -> Result<(), String> {
         matches!(&config.mode, Mode::Session(s) if matches!(s.storage, Some((_,Startup::Resume))));
     let participants = config.participants();
     let codec = CotCodec::new(WireForm::TakLean, participants, config.session_seed);
+    #[cfg(feature = "recovery-load")]
+    if let Some(plan) = &config.trial {
+        plan.wait()?;
+    }
     let start = Instant::now();
     let utc_base_us = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1001,6 +1044,17 @@ pub fn run(args: &Args) -> Result<(), String> {
             })
         }
     };
+    #[cfg(feature = "recovery-load")]
+    let mut planned = VecDeque::new();
+    #[cfg(feature = "recovery-load")]
+    if let Some(plan) = &config.trial {
+        session
+            .as_mut()
+            .unwrap()
+            .configure_load_trial(plan.freeze, plan.delays)
+            .map_err(|e| e.to_string())?;
+        planned = plan.local_onsets(utc_base_us)?;
+    }
     let mut state_sequence: i64 = if matches!(&config.mode, Mode::Session(s) if s.storage.is_some())
     {
         // Allocate a fresh, nonoverlapping range for the process before any state.
@@ -1052,6 +1106,10 @@ pub fn run(args: &Args) -> Result<(), String> {
         })
     );
 
+    #[cfg(feature = "recovery-load")]
+    if config.trial.is_some() {
+        std::io::stdout().flush().map_err(|e| e.to_string())?;
+    }
     let gate = Arc::new(Gate {
         my_index: AtomicI32::new(fixed_id),
         present: AtomicU64::new(if session.is_some() {
@@ -1068,6 +1126,8 @@ pub fn run(args: &Args) -> Result<(), String> {
     let stop = Arc::new(AtomicBool::new(false));
     let (action_tx, action_rx) = mpsc::channel();
     let receiver = Receiver {
+        #[cfg(feature = "recovery-load")]
+        erase: config.trial.as_ref().map(|p| p.erase),
         socket: receive_socket,
         codec: codec.clone(),
         uid: uid.clone(),
@@ -1092,6 +1152,8 @@ pub fn run(args: &Args) -> Result<(), String> {
         utc_base_us,
     };
     let mut sender = Sender {
+        #[cfg(feature = "recovery-load")]
+        trial_clock: config.trial.as_ref().map(|_| start),
         socket,
         group: SocketAddr::V4(config.group),
         cell_group: cell_group(&config).map(SocketAddr::V4),
@@ -1119,6 +1181,10 @@ pub fn run(args: &Args) -> Result<(), String> {
     let summary_period = 1e9 / config.summary_hz;
     let session_period = 1e9 / config.session_hz;
     let mut next_event_ns = config.warmup_ns + rng.exponential_ns(config.input_hz);
+    #[cfg(feature = "recovery-load")]
+    if let Some(onset) = planned.pop_front() {
+        next_event_ns = onset;
+    }
     let (mut marker_at, mut delete_at) = match &config.mode {
         Mode::Session(s) => (s.marker_at, s.delete_at),
         _ => (None, None),
@@ -1150,6 +1216,8 @@ pub fn run(args: &Args) -> Result<(), String> {
     } else {
         0
     };
+    #[cfg(feature = "recovery-load")]
+    let mut last_view = None;
     let mut tick: u64 = 0;
     loop {
         let tick_ns = first_tick + seconds_ns(tick as f64 / config.opportunity_hz);
@@ -1165,6 +1233,11 @@ pub fn run(args: &Args) -> Result<(), String> {
         // What the receiver heard.
         while let Ok(action) = action_rx.try_recv() {
             match action {
+                #[cfg(feature = "recovery-load")]
+                Action::Publish(owner, seq) => {
+                    writeln!(sender.log, "P,{},{owner},{seq}", start.elapsed().as_nanos())
+                        .map_err(io)?;
+                }
                 Action::Draft { draft, wire, t_ns } => {
                     if let Some(s) = session.as_mut() {
                         s.on_draft(draft, &wire, t_ns, &mut l5_out);
@@ -1303,6 +1376,21 @@ pub fn run(args: &Args) -> Result<(), String> {
                     builder.id = index;
                 }
                 builder.epoch = s.epoch() as i32;
+                #[cfg(feature = "recovery-load")]
+                let now = if config.trial.is_some() {
+                    start.elapsed().as_nanos() as u64
+                } else {
+                    now
+                };
+                #[cfg(feature = "recovery-load")]
+                if config.trial.is_some() && s.markers_ready() {
+                    let view = (s.retained_count(), s.live_markers().len());
+                    if last_view != Some(view) {
+                        writeln!(sender.log, "V,{now},{},{},{}", view.0, view.1, s.digest())
+                            .map_err(io)?;
+                        last_view = Some(view);
+                    }
+                }
                 for note in s.take_notes() {
                     writeln!(
                         sender.log,
@@ -1425,6 +1513,11 @@ pub fn run(args: &Args) -> Result<(), String> {
                     event_sequence,
                     true,
                 );
+                #[cfg(feature = "recovery-load")]
+                if config.trial.is_some() {
+                    next_event_ns = planned.pop_front().unwrap_or(u64::MAX);
+                    continue;
+                }
                 next_event_ns += rng.exponential_ns(config.input_hz);
             }
             // Markers (L7, retained) and deletes, when a session holds them.
@@ -1685,9 +1778,23 @@ pub fn run(args: &Args) -> Result<(), String> {
             resends.clear();
         }
 
+        #[cfg(feature = "recovery-load")]
+        if config.trial.is_some() {
+            // Keep partial traces usable even if this process is killed.
+            sender.log.flush().map_err(io)?;
+        }
         tick += 1;
     }
 
+    #[cfg(feature = "recovery-load")]
+    if config.trial.is_some() {
+        let elapsed = start.elapsed().as_micros() as i64;
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_micros() as i64;
+        writeln!(sender.log, "C,{}", wall - utc_base_us - elapsed).map_err(io)?;
+    }
     stop.store(true, Ordering::Relaxed);
     if let Some(s) = session.as_mut() {
         for note in s.take_notes() {

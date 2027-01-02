@@ -24,6 +24,8 @@ pub(in crate::session) struct Store {
     _lock: File,
     identity: Identity,
     writes: u64,
+    #[cfg(feature = "recovery-load")]
+    sync_delay_ms: [u64; 2],
     // Reserve heartbeat serials in blocks rather than syncing on every heartbeat.
     serial_limit: u64,
     state_limit: i64,
@@ -106,6 +108,8 @@ impl Store {
             _lock: lock,
             identity,
             writes: 0,
+            #[cfg(feature = "recovery-load")]
+            sync_delay_ms: [0; 2],
             serial_limit: 0,
             state_limit: 0,
             left: false,
@@ -185,11 +189,19 @@ impl Store {
         f.write_all(&crc32fast::hash(&bytes).to_le_bytes())?;
         f.write_all(&bytes)?;
         self.boundary(Boundary::FileSync)?;
+        #[cfg(feature = "recovery-load")]
+        if self.sync_delay_ms[0] != 0 {
+            std::thread::sleep(std::time::Duration::from_millis(self.sync_delay_ms[0]));
+        }
         f.sync_all()?;
         drop(f);
         self.boundary(Boundary::Rename)?;
         fs::rename(tmp, self.dir.join("state"))?;
         self.boundary(Boundary::DirectorySync)?;
+        #[cfg(feature = "recovery-load")]
+        if self.sync_delay_ms[1] != 0 {
+            std::thread::sleep(std::time::Duration::from_millis(self.sync_delay_ms[1]));
+        }
         sync_dir(&self.dir)?;
         self.writes += 1;
         self.boundary(Boundary::Reply)
@@ -500,6 +512,25 @@ impl Session {
     /// An I/O failure permanently fences this instance. Drop it and resume from disk.
     pub fn storage_error(&self) -> Option<&io::Error> {
         self.storage_error.as_ref()
+    }
+
+    /// Experiment only. All participants use the same settings. Suppress new
+    /// swap proposals in the control arm without changing voting or validation.
+    #[cfg(feature = "recovery-load")]
+    pub fn configure_load_trial(
+        &mut self,
+        freeze_seats: bool,
+        delays_ms: [u64; 2],
+    ) -> io::Result<()> {
+        let r = self
+            .succession
+            .as_mut()
+            .and_then(|s| s.rotation.as_mut())
+            .ok_or_else(invalid)?;
+        let store = self.store.as_mut().ok_or_else(invalid)?;
+        r.freeze_seats = freeze_seats;
+        store.sync_delay_ms = delays_ms;
+        Ok(())
     }
 
     /// Count successful durable snapshot replacements since this process started.

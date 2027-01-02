@@ -889,6 +889,8 @@ impl Session {
                 if s.objects.as_ref().is_none_or(|o| o.challenge.is_none()) {
                     self.objects_ready();
                 }
+                #[cfg(feature = "recovery-load")]
+                self.note("heartbeat_seen", sender as i64, m.ballot as i64, now as i64);
             }
             return;
         }

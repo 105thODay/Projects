@@ -55,7 +55,7 @@ impl Succession {
             && run.attempts >= 2
             && waited >= DEPOSE_AFTER
             && now.saturating_sub(run.last) <= RUN_ENDS;
-        failing.then_some(waited - DEPOSE_AFTER)
+        failing.then(|| waited - DEPOSE_AFTER)
     }
 }
 

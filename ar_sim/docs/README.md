@@ -4,8 +4,8 @@ Word exports of the two interface control documents for the Networked AR Rendere
 
 | File | Document | Exported | Source revision |
 |---|---|---|---|
-| `HICD_Networked_AR_Renderer.docx` | HICD: session, cell and marker controls | 2 January 2027 | 85 |
-| `Network_Layer_ICD_Networked_AR_Renderer.docx` | Network Layer ICD: peer messaging | 2 January 2027 | 117 |
+| `HICD_Networked_AR_Renderer.docx` | HICD: session, cell and marker controls | 2 January 2027 | 89 |
+| `Network_Layer_ICD_Networked_AR_Renderer.docx` | Network Layer ICD: peer messaging | 2 January 2027 | 121 |
 
 Both carry the rulings through 2 January 2027: 64 players in eight cells of 8, the marker cap
 kept at 50, split readiness, and two profiles: a single group of 2 to 8 players with a fixed

@@ -1,72 +1,141 @@
 //! Experimental session authority extension. Identities are roster UIDs, except
-//! for the five-bit voter mask and the low six bits of a ballot (stable roster index).
-use super::{element, number, tak, DecodeError, Envelope};
+//! for the roster-index voter mask and the low six bits of a ballot (stable roster index).
+use super::{element, number, tak, DecodeError, Envelope, ItemId};
+
+/// A compact point in an application-defined spatial frame, in millimeters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarkerPoint {
+    pub frame: u32,
+    pub xyz_mm: [i32; 3],
+    pub style: u16,
+}
+
+/// Some(point) creates an immutable marker. None permanently tombstones it.
+/// The owner/sequence pair is never recycled within the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarkerEdit {
+    pub actor: u8,
+    pub item: ItemId,
+    pub point: Option<MarkerPoint>,
+}
+
+impl std::fmt::Display for MarkerEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}.{}.{}",
+            self.actor, self.item.owner, self.item.sequence
+        )?;
+        if let Some(MarkerPoint {
+            frame,
+            xyz_mm: [x, y, z],
+            style,
+        }) = self.point
+        {
+            write!(f, ".{frame}.{x}.{y}.{z}.{style}")?;
+        }
+        Ok(())
+    }
+}
+impl std::str::FromStr for MarkerEdit {
+    type Err = DecodeError;
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let mut parts = text.split('.');
+        let mut next = || parts.next().ok_or_else(invalid);
+        let actor = number(next()?, "actor")?;
+        let owner = number(next()?, "owner")?;
+        let sequence = number(next()?, "sequence")?;
+        if actor >= 64 || !(0..64).contains(&owner) || sequence <= 0 {
+            return Err(invalid());
+        }
+        let point = if let Some(first) = parts.next() {
+            let mut coord = || number(parts.next().ok_or_else(invalid)?, "coordinate");
+            let xyz_mm = [coord()?, coord()?, coord()?];
+            let style = number(parts.next().ok_or_else(invalid)?, "style")?;
+            if parts.next().is_some() || owner != i32::from(actor) {
+                return Err(invalid());
+            }
+            Some(MarkerPoint {
+                frame: number(first, "frame")?,
+                xyz_mm,
+                style,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            actor,
+            item: ItemId { owner, sequence },
+            point,
+        })
+    }
+}
 
 /// One complete session record, independent of the ballot that carries it forward.
 /// The low six bits of the writer term identify the writer. Membership has its own epoch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decision {
-    /// The ballot that elected the current writer.
+    /// Delta for this revision only.
+    pub edit: Option<MarkerEdit>,
+    /// Exactly five stable roster indices. The fixed protocol always uses 0..5.
+    pub seats: u64,
     pub term: u64,
-    /// Counts every change to who is present.
     pub epoch: u32,
-    /// The session has ended.
     pub closed: bool,
-    /// One bit per roster index that has left and not returned.
     pub departed: u64,
-    /// Every uid ever admitted, by roster index.
     pub roster: Vec<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-/// What an authority message says. The letter in each comment is its code on the wire.
 pub enum Action {
-    /// `h`: the writer is alive; the number rises with each one.
+    Request(MarkerEdit),
+    Check(u64),
+    Current(u64, Vec<u64>),
     Heartbeat(u64),
-    /// `p`: a successor asks the voters whether they too have lost the writer.
     Probe,
-    /// `s`: a voter agrees that the writer is silent.
     Support,
-    /// `r`: a proposer asks the voters to promise its ballot.
     Prepare,
-    /// `v`: a voter promises, and reports the value it already accepted and that
-    /// value's ballot, if any.
     Promise(Option<(u64, Decision)>),
-    /// `a`: the proposer asks the voters to accept this record.
     Accept(Decision),
-    /// `k`: a voter accepts.
     Accepted,
-    /// `c`: the record is chosen; `voters` has one bit per seat that accepted it.
-    Commit { voters: u8, value: Decision },
-    /// `q`: a peer that is behind asks for the revisions it missed.
+    Commit { voters: u64, value: Decision },
     Sync,
+    Present,
+    Install(Decision),
+    Installed,
 }
 
 /// Revision is the slot being voted on, or the committed revision for heartbeats and sync.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Authority {
+    /// Nonzero only for the durable shared-object protocol.
+    pub marker_limit: u8,
+    /// Zero selects the original fixed protocol. Otherwise index modulo cells
+    /// identifies a member's cell in the guarded replacement experiment.
+    pub cells: u8,
     pub session: u32,
-    /// The sender's uid.
     pub sender: u32,
     pub revision: u64,
-    /// The ballot this message belongs to; its low six bits are its owner's roster index.
-    /// A heartbeat carries the writer's term here.
     pub ballot: u64,
     pub action: Action,
     pub time_us: i64,
 }
 
 impl Decision {
-    /// The record on the wire, as five comma-separated fields: term, epoch, closed,
-    /// departed mask, and the roster as eight hex digits per uid, run together.
     fn detail(&self) -> String {
         let roster = self
             .roster
             .iter()
             .map(|id| format!("{id:08x}"))
             .collect::<String>();
+        let suffix = if self.seats == 31 {
+            String::new()
+        } else {
+            format!(",{}", self.seats)
+        };
+        let change = self.edit.map_or_else(String::new, |op| format!("/{op}"));
         format!(
-            "{},{},{},{},{}",
+            "{},{},{},{},{}{suffix}{change}",
             self.term,
             self.epoch,
             u8::from(self.closed),
@@ -75,8 +144,11 @@ impl Decision {
         )
     }
 
-    /// Reads a record back. The roster must hold 5 to 64 uids.
     fn parse(text: &str) -> Result<Self, DecodeError> {
+        let (text, edit) = match text.split_once('/') {
+            Some((header, delta)) => (header, Some(delta.parse()?)),
+            None => (text, None),
+        };
         let mut parts = text.splitn(5, ',');
         let mut next = || parts.next().ok_or_else(invalid);
         let term = number(next()?, "writer term")?;
@@ -87,7 +159,14 @@ impl Decision {
             _ => return Err(invalid()),
         };
         let departed = number(next()?, "departure mask")?;
-        let ids = next()?;
+        let tail = next()?;
+        let (ids, seats) = match tail.split_once(',') {
+            Some((ids, mask)) => (ids, number::<u64>(mask, "seat mask")?),
+            None => (tail, 31),
+        };
+        if seats.count_ones() != 5 {
+            return Err(invalid());
+        }
         if !(40..=512).contains(&ids.len())
             || ids.len() % 8 != 0
             || !ids.bytes().all(|c| c.is_ascii_hexdigit())
@@ -99,6 +178,8 @@ impl Decision {
             .map(|i| super::hex8(&ids[i..i + 8], "roster UID"))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
+            edit,
+            seats,
             term,
             epoch,
             closed,
@@ -113,9 +194,18 @@ fn invalid() -> DecodeError {
 }
 
 impl Action {
-    /// The action on the wire: its letter, then its fields after colons.
     fn detail(&self) -> String {
         match self {
+            Self::Check(n) => format!("q:{n}"),
+            Self::Current(serial, tokens) => format!(
+                "r:{serial}:{}",
+                tokens
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            Self::Request(op) => format!("o:{op}"),
             Self::Heartbeat(n) => format!("h:{n}"),
             Self::Probe => "p".into(),
             Self::Support => "s".into(),
@@ -126,6 +216,9 @@ impl Action {
             Self::Accepted => "k".into(),
             Self::Commit { voters, value } => format!("c:{voters}:{}", value.detail()),
             Self::Sync => "q".into(),
+            Self::Installed => "j".into(),
+            Self::Install(d) => format!("n:{}", d.detail()),
+            Self::Present => "i".into(),
         }
     }
 
@@ -137,10 +230,26 @@ impl Action {
             "v" => Ok(Self::Promise(None)),
             "k" => Ok(Self::Accepted),
             "q" => Ok(Self::Sync),
+            "j" => Ok(Self::Installed),
+            "i" => Ok(Self::Present),
             _ => {
                 let (kind, tail) = text.split_once(':').ok_or_else(invalid)?;
                 match kind {
+                    "q" => Ok(Self::Check(number(tail, "boot token")?)),
+                    "r" => {
+                        let (serial, list) = tail.split_once(':').ok_or_else(invalid)?;
+                        if list.split(',').count() > 32 {
+                            return Err(invalid());
+                        }
+                        let tokens = list
+                            .split(',')
+                            .map(|token| number(token, "boot token"))
+                            .collect::<Result<_, _>>()?;
+                        Ok(Self::Current(number(serial, "heartbeat serial")?, tokens))
+                    }
+                    "o" => Ok(Self::Request(tail.parse()?)),
                     "h" => Ok(Self::Heartbeat(number(tail, "heartbeat serial")?)),
+                    "n" => Ok(Self::Install(Decision::parse(tail)?)),
                     "a" => Ok(Self::Accept(Decision::parse(tail)?)),
                     "v" | "c" => {
                         let (n, d) = tail.split_once(':').ok_or_else(invalid)?;
@@ -161,24 +270,33 @@ impl Action {
     }
 }
 
-/// One authority message as a draft TAK message of type `t-x-ar-v`, stale after a second.
 pub(super) fn encode(m: &Authority) -> Vec<u8> {
+    let mut fields = vec![
+        ("s", format!("{:08x}", m.session)),
+        ("sd", format!("{:08x}", m.sender)),
+        ("r", m.revision.to_string()),
+        ("b", m.ballot.to_string()),
+        ("a", m.action.detail()),
+    ];
+    if m.cells != 0 {
+        fields.push(("cells", m.cells.to_string()));
+    }
+    if m.marker_limit > 0 {
+        fields.push(("limit", m.marker_limit.to_string()));
+    }
     tak(Envelope {
-        kind: "t-x-ar-v",
+        kind: if m.marker_limit > 0 {
+            "t-x-ar-v3"
+        } else if m.cells == 0 {
+            "t-x-ar-v"
+        } else {
+            "t-x-ar-v2"
+        },
         uid: format!("{:08x}.v.{:08x}", m.session, m.sender),
         time_us: m.time_us,
         stale_us: m.time_us.saturating_add(1_000_000),
         how: "m-g",
-        xml: element(
-            "arv",
-            &[
-                ("s", format!("{:08x}", m.session)),
-                ("sd", format!("{:08x}", m.sender)),
-                ("r", m.revision.to_string()),
-                ("b", m.ballot.to_string()),
-                ("a", m.action.detail()),
-            ],
-        ),
+        xml: element("arv", &fields),
         callsign: None,
         platform: None,
     })
@@ -191,6 +309,8 @@ mod tests {
     #[test]
     fn authority_roundtrips_with_full_roster() {
         let d = Decision {
+            edit: None,
+            seats: (1 << 63) | 15,
             term: 129,
             epoch: 2,
             closed: false,
@@ -207,12 +327,17 @@ mod tests {
             Action::Accept(d.clone()),
             Action::Accepted,
             Action::Commit {
-                voters: 14,
+                voters: (1 << 63) | 6,
                 value: d.clone(),
             },
             Action::Sync,
+            Action::Present,
+            Action::Install(d.clone()),
+            Action::Installed,
         ] {
             let m = Draft::Authority(Authority {
+                marker_limit: 0,
+                cells: 8,
                 session: 42,
                 sender: 2,
                 revision: 3,
@@ -233,6 +358,70 @@ mod tests {
             "c:256:1,2,0,0,abc",
         ] {
             assert!(Action::parse(malformed).is_err());
+        }
+    }
+
+    #[test]
+    fn full_size_object_frames_fit_the_payload_budget() {
+        let op = MarkerEdit {
+            actor: 63,
+            item: ItemId {
+                owner: 63,
+                sequence: i64::MAX,
+            },
+            point: Some(MarkerPoint {
+                frame: u32::MAX,
+                xyz_mm: [i32::MIN; 3],
+                style: u16::MAX,
+            }),
+        };
+        let d = Decision {
+            edit: Some(op),
+            seats: (1 << 63) | 15,
+            term: u64::MAX - 64,
+            epoch: u32::MAX,
+            closed: false,
+            departed: (1 << 62),
+            roster: (0..64).collect(),
+        };
+        for action in [
+            Action::Request(op),
+            Action::Request(MarkerEdit {
+                actor: 0,
+                point: None,
+                ..op
+            }),
+            Action::Check(u64::MAX),
+            Action::Current(u64::MAX, vec![u64::MAX; 32]),
+            Action::Promise(Some((u64::MAX - 1, d.clone()))),
+            Action::Accept(d.clone()),
+            Action::Commit {
+                voters: (1 << 63) | 6,
+                value: d,
+            },
+        ] {
+            let m = Draft::Authority(Authority {
+                marker_limit: 50,
+                cells: 8,
+                session: 42,
+                sender: 63,
+                revision: u64::MAX,
+                ballot: u64::MAX,
+                action,
+                time_us: 1_794_577_632_000_000,
+            });
+            let wire = encode(&m);
+            assert!(wire.len() <= 1200, "{} bytes", wire.len());
+            assert_eq!(decode(&wire), Ok(m));
+        }
+        for invalid in [
+            "64.1.1",
+            "2.1.1.2.3.4.5.6",
+            "1.1.0",
+            "1.1.2.3",
+            "1.1.2.3.4.5.6.7.8",
+        ] {
+            assert!(invalid.parse::<MarkerEdit>().is_err());
         }
     }
 }

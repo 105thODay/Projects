@@ -24,6 +24,8 @@ fn transport(index: i32) -> Transport {
         repair_share_bits: 32_000,
         overhead_bytes: 56,
         max_events_per_s: 7,
+        first_state_sequence: 0,
+        authority_headroom: None,
     };
     Transport::new(config, None)
 }

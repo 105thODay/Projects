@@ -32,7 +32,7 @@ use cot_draft::{Draft, ItemId};
 
 use crate::api::{Indication, Pose, Position, Refusal};
 use crate::ledger::{Class, Ledger};
-use crate::session::{Outgoing, Session, MARKER_LOCAL_BASE};
+use crate::session::{kind, Outgoing, Session, MARKER_LOCAL_BASE};
 
 /// Sequences one repair request may name.
 const MAX_REPAIR_LIST: usize = 32;
@@ -74,6 +74,14 @@ pub struct TransportConfig {
     pub overhead_bytes: u64,
     /// Inputs the urgent reserve holds in one rolling second.
     pub max_events_per_s: usize,
+    /// The avatar states are numbered from the one after this. A device that restarts
+    /// from durable state reserves a fresh range and passes its start (see
+    /// `Session::reserve_state_sequences`); otherwise 0.
+    pub first_state_sequence: i64,
+    /// Bits of the state-and-control share kept free for authority messages, so avatar
+    /// state cannot crowd out a vote: the first while this device holds a voting seat, is
+    /// the writer, or has a round pending; the second otherwise. None keeps nothing back.
+    pub authority_headroom: Option<(u64, u64)>,
 }
 
 /// Where and how sure: the fields an event or an avatar state carries besides its pose.
@@ -225,6 +233,8 @@ pub struct Transport {
     epoch: i32,
     /// Play-ready: it may send its own traffic.
     ready: bool,
+    /// Bits of the state-and-control share kept free for authority messages right now.
+    headroom: u64,
     /// Its index while it was last a member, for the track it withdraws on leaving.
     last_index: Option<i32>,
     was_leaving: bool,
@@ -275,11 +285,12 @@ impl Transport {
             id: config.fixed_index.unwrap_or(0).max(0),
             epoch: 1,
             ready: session.is_none(),
+            headroom: 0,
             last_index: None,
             was_leaving: false,
             avatar: None,
             event_sequence: 0,
-            state_sequence: 0,
+            state_sequence: config.first_state_sequence,
             events: HashMap::new(),
             highest_complete: 0,
             recent_inputs: VecDeque::new(),
@@ -382,7 +393,11 @@ impl Transport {
         to_cell: bool,
     ) -> bool {
         let bits = self.bits(&wire);
-        if !self.ledger.admits(t_ns, bits, class) {
+        // State and control leave the headroom free; an authority message may use it.
+        // Only the bits actually sent are charged.
+        let yields = matches!(class, Class::State | Class::Control) && kind != kind::AUTHORITY;
+        let margin = if yields { self.headroom } else { 0 };
+        if !self.ledger.admits(t_ns, bits + margin, class) {
             self.stats.deferred[class as usize] += 1;
             self.trace.push(Trace::Deferred {
                 t_ns,
@@ -642,7 +657,7 @@ impl Transport {
             MessageKind::Control => {
                 if let Some(session) = self.session.as_mut() {
                     let epoch = message.membership_epoch.max(0) as u32;
-                    session.on_summary(message.sender, epoch);
+                    session.on_summary_at(message.sender, epoch, t_ns);
                 }
                 // The summary names the owner's newest event whose copies have all gone out;
                 // anything at or below it that has not arrived is lost, so ask for it, unless
@@ -689,6 +704,12 @@ impl Transport {
         let index = session.index();
         self.epoch = session.epoch() as i32;
         self.ready = session.ready();
+        if let Some((active, standby)) = self.config.authority_headroom {
+            let seats = session.voter_mask().unwrap_or(0);
+            let seated = index.is_some_and(|i| (0..64).contains(&i) && seats & (1 << i) != 0);
+            let active_now = seated || session.is_leader() || session.authority_pending();
+            self.headroom = if active_now { active } else { standby };
+        }
         for note in session.take_notes() {
             let (what, a, b, c) = (note.what, note.a, note.b, note.c);
             self.trace.push(Trace::Note {

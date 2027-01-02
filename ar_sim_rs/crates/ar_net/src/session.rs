@@ -4,7 +4,11 @@
 //! 2 to 8 players and a leader fixed for the session's life. Session::with_succession is
 //! the cell profile: 5 to 64 players, an agreed starting roster, and three of five voters
 //! who confirm each session revision and replace a silent leader.
-//! In both modes one leader creates the session, admits candidates, readmits a returning member at its old
+//! Durable voting disables the original marker path. With Session::shared_objects,
+//! edits occupy authority revisions and a restarted peer waits for the writer
+//! before exposing shared_snapshot. The barrier below applies to volatile mode.
+//!
+//! In volatile sessions one leader creates the session, admits candidates, readmits a returning member at its old
 //! index, marks a member departed when it drops its own track, relays the retained set to every
 //! newcomer (tombstones first, then markers, then a snapshot barrier) on the catch-up lane, and
 //! closes the session. Every member keeps the retained set: live markers and tombstones, at most
@@ -36,6 +40,7 @@
 //! Every time is nanoseconds on the caller's monotonic clock, named `t_ns`.
 
 mod succession;
+pub use succession::storage::Startup;
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -228,6 +233,8 @@ pub struct Session {
     // The latest session record: written by the leader, applied by everyone else.
     /// Present only for the opt-in fixed-voter session.
     succession: Option<succession::Succession>,
+    store: Option<succession::storage::Store>,
+    storage_error: Option<std::io::Error>,
     /// Founder in ordinary mode, last confirmed writer in automatic mode.
     leader_uid: Option<String>,
     /// Counts every change to the record; a member applies only a higher one.
@@ -359,7 +366,7 @@ impl Session {
 
     /// The marker controls are unlocked (HICD `on_markers_ready`).
     pub fn markers_ready(&self) -> bool {
-        self.ready() && self.markers_ready
+        self.ready() && (self.objects_synced() || (self.markers_ready && self.store.is_none()))
     }
 
     /// The session is still a lobby: no inputs and no markers until `start_match`.
@@ -406,17 +413,35 @@ impl Session {
 
     /// Live markers and tombstones together: what the cap limits.
     pub fn retained_count(&self) -> usize {
-        self.markers.len() + self.tombstones.len()
+        self.object_records()
+            .map_or(self.markers.len() + self.tombstones.len(), BTreeMap::len)
     }
 
     /// The markers a member may still delete.
     pub fn live_markers(&self) -> Vec<ItemId> {
+        if let Some(items) = self.object_records() {
+            if !self.markers_ready() {
+                return Vec::new();
+            }
+            return items
+                .values()
+                .filter(|m| m.point.is_some())
+                .map(|m| m.item)
+                .collect();
+        }
         self.markers.keys().copied().collect()
     }
 
-    /// A digest of the retained set (FNV-1a over its item names), so the analysis can check
-    /// that every member ended with the same one.
+    /// Diagnostic digest of retained state. V3 includes the complete current records
+    /// in key order. Legacy sessions use FNV-1a over item names.
     pub fn digest(&self) -> String {
+        if let Some(records) = self.object_records() {
+            let mut crc = crc32fast::Hasher::new();
+            for op in records.values() {
+                crc.update(format!("{op};").as_bytes());
+            }
+            return format!("objects-{:08x}", crc.finalize());
+        }
         let live = self.markers.keys().map(|item| format!("m{item};"));
         let dead = self.tombstones.keys().map(|item| format!("t{item};"));
         let hash = live
@@ -431,20 +456,29 @@ impl Session {
     /// The run's outcome on this device, for the harness's report.
     pub fn summary(&self) -> serde_json::Value {
         let c = &self.counters;
+        let live = self.object_records().map_or(self.markers.len(), |items| {
+            items.values().filter(|m| m.point.is_some()).count()
+        });
         serde_json::json!({
             "role": if self.config.leader { "leader" } else { "member" },
             "uid": self.config.uid,
             "leader_uid": self.leader_uid,
             "writer_term": self.writer_term(),
+            "voter_mask":self.voter_mask(),
             "authority_pending": self.authority_pending(),
+            "durable": self.store.is_some(),
+            "authority_writes": self.authority_writes(),
+            "storage_failed": self.storage_error.is_some(),
             "state": self.state.name(),
             "index": self.my_index,
             "epoch": self.epoch,
             "revision": self.revision,
             "roster": self.roster,
             "departed": self.departed,
-            "live_markers": self.markers.len(),
-            "tombstones": self.tombstones.len(),
+            "live_markers":live,
+            "marker_pending":self.pending_marker().is_some(),
+            "markers_ready":self.markers_ready(),
+            "tombstones":self.retained_count()-live,
             "retained_digest": self.digest(),
             "admissions": c.admissions,
             "readmissions": c.readmissions,
@@ -544,7 +578,7 @@ impl Session {
     /// so a newcomer never draws a marker that is already deleted. One run serves every
     /// newcomer; one that joins partway asks for what the barrier shows it missed.
     fn start_catchup(&mut self, t_ns: u64) {
-        if !self.lane.is_empty() {
+        if self.store.is_some() || !self.lane.is_empty() {
             return;
         }
         let dead = self.tombstones.keys().copied().map(LaneItem::Tombstone);
@@ -761,7 +795,7 @@ impl Session {
     /// A newcomer asks the leader for items. Naming none asks for a whole run. Named items go
     /// to the front of the lane, each at most once a second however many ask.
     fn on_catchup_request(&mut self, request: CatchupRequest, t_ns: u64) {
-        if !self.config.leader {
+        if self.store.is_some() || !self.config.leader {
             return;
         }
         if request.missing.is_empty() {
@@ -1019,6 +1053,9 @@ impl Session {
     /// A marker create heard on the air (first copy, repair or catch-up). A tombstone
     /// outranks it, so a late create never brings a deleted marker back.
     pub fn on_marker(&mut self, marker: ItemId, wire: &[u8]) {
+        if self.store.is_some() {
+            return;
+        }
         if self.tombstones.contains_key(&marker) {
             self.counters.creates_after_tombstone += 1;
         } else if let Entry::Vacant(slot) = self.markers.entry(marker) {
@@ -1031,6 +1068,9 @@ impl Session {
 
     /// A delete, heard or this device's own: the marker goes and its tombstone stays.
     fn apply_delete(&mut self, delete: &MarkerDelete, wire: &[u8]) {
+        if self.store.is_some() {
+            return;
+        }
         let marker = delete.target;
         self.markers.remove(&marker);
         if let Entry::Vacant(slot) = self.tombstones.entry(marker) {
@@ -1203,6 +1243,9 @@ impl Session {
         else {
             return Err(Refusal::NotMember);
         };
+        if !self.mark_left(true) {
+            return Err(Refusal::NotReady);
+        }
         if let Some(s) = self.succession.as_mut() {
             s.cancel_round();
             self.config.leader = false;
@@ -1252,6 +1295,9 @@ impl Session {
 
     /// The caller built and sent the marker `may_place` allowed.
     pub fn placed(&mut self, item: ItemId, wire: &[u8]) {
+        if self.store.is_some() {
+            return;
+        }
         self.counters.markers_placed += 1;
         self.on_marker(item, wire);
     }
@@ -1264,6 +1310,9 @@ impl Session {
     /// HICD 5.3 `delete_marker`. Builds this member's delete of `target`, applies it locally,
     /// and returns it to send.
     pub fn delete_marker(&mut self, target: ItemId, t_ns: u64) -> Result<Outgoing, Refusal> {
+        if self.object_limit() != 0 {
+            return Err(Refusal::Capability);
+        }
         let Some(deleter) = self.index() else {
             return Err(Refusal::NotMember);
         };
@@ -1410,6 +1459,9 @@ impl Session {
     /// The newcomer's catch-up: ask for what the barrier lists and it lacks, and unlock the
     /// marker controls once it holds it all. With no barrier in time, ask for everything.
     fn catchup_tick(&mut self, t_ns: u64, out: &mut Vec<Outgoing>) {
+        if self.store.is_some() {
+            return;
+        }
         let mut missing = self.missing();
         let heard_barrier = self.barrier.is_some();
         if heard_barrier && missing.is_empty() {
@@ -1459,7 +1511,7 @@ impl Session {
             self.note(how, took, waiting_on, self.heard_at_epoch.len() as i64);
             self.state = State::Ready;
             self.indications.push(Indication::JoinReady);
-            if self.markers_ready {
+            if self.markers_ready() {
                 self.indications.push(Indication::MarkersReady);
             }
         }

@@ -14,6 +14,9 @@
 //!             The preflight and the qualification multicast check use it.
 //!   session   `role=leader|member uid=<8 hex> session=<8 hex>`: L5 per `ar_net::session`. Members
 //!             join (at `join_at_s`), are admitted, catch up and then send.
+//!             Persistent runs use voter_dir=, voter_start=create|resume and input_hz=0.
+//!             shared_objects=1 adds durable marker_at_s / delete_at_s one-shot requests.
+//!             replace_voters=1 enables guarded seat changes in new persistent sessions.
 //!             Optional succession= lists at least five comma-separated UIDs in roster order.
 //!             Members can rejoin (`leave_at_s`, `rejoin_at_s`); the leader closes at `close_at_s`.
 //!
@@ -47,14 +50,19 @@ use socket2::{Domain, Protocol, Socket, Type};
 use crate::Args;
 use ar_net::api::{Indication, Pose, Position, Refusal, Uid};
 use ar_net::ledger::Class;
-use ar_net::session::{Session, SessionConfig};
+use ar_net::session::{Session, SessionConfig, Startup};
 use ar_net::transport::{fnv1a, Avatar, Fix, Trace, Transport, TransportConfig};
 
 /// Roster indices a session can issue; indices are never reused (R16).
 const SESSION_INDEX_SPACE: usize = 64;
 
 struct SessionArgs {
+    replace: bool,
+    marker_at: Option<u64>,
+    delete_at: Option<u64>,
+    objects: bool,
     succession: Option<Vec<Uid>>,
+    storage: Option<(std::path::PathBuf, Startup)>,
     leader: bool,
     uid: String,
     session: u32,
@@ -164,7 +172,40 @@ impl Config {
                         .collect::<Result<Vec<_>, _>>()?,
                 )
             };
+            let dir = args.text("voter_dir", "");
+            let startup = args.text("voter_start", "");
+            let storage = match (dir.is_empty(), startup.as_str(), succession.is_some()) {
+                (true, "", _) => None,
+                (false, "create", true) => Some((dir.into(), Startup::Create)),
+                (false, "resume", true) => Some((dir.into(), Startup::Resume)),
+                _ => {
+                    return Err(
+                        "supply succession=, voter_dir= and voter_start=create|resume together"
+                            .into(),
+                    )
+                }
+            };
+            let replace = match args.number::<u8>("replace_voters", 0)? {
+                0 => false,
+                1 if storage.is_some() => true,
+                _ => return Err("replace_voters=1 needs durable voting".into()),
+            };
+            let objects = match args.number::<u8>("shared_objects", 0)? {
+                0 => false,
+                1 if replace => true,
+                _ => return Err("shared_objects=1 needs replace_voters=1".into()),
+            };
+            let marker_at = optional_ns(args.number("marker_at_s", -1.0)?);
+            let delete_at = optional_ns(args.number("delete_at_s", -1.0)?);
+            if !objects && (marker_at.is_some() || delete_at.is_some()) {
+                return Err("one-shot markers need shared_objects=1".into());
+            }
             Mode::Session(SessionArgs {
+                objects,
+                marker_at,
+                delete_at,
+                replace,
+                storage,
                 succession,
                 leader: role == "leader",
                 uid,
@@ -180,11 +221,28 @@ impl Config {
             })
         };
         let cells: u32 = args.number("cells", 0)?;
+        if let Mode::Session(s) = &mode {
+            if s.replace && !(1..=8).contains(&cells) {
+                return Err("replacement needs cells=1..8".into());
+            }
+        }
         let default_cell = match &mode {
             Mode::Fixed { id, n } if cells > 0 => (*id as u32) / ((*n as u32 / cells).max(1)),
             _ => 0,
         };
         let cell: u32 = args.number("cell", default_cell)?;
+        if let Mode::Session(s) = &mode {
+            if s.replace
+                && s.succession
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .position(|u| u.0 == u32::from_str_radix(&s.uid, 16).unwrap())
+                    .is_none_or(|i| i % cells as usize != cell as usize)
+            {
+                return Err("replacement requires cell = roster index modulo cells".into());
+            }
+        }
         if cells > 0 && (cell >= cells || u32::from(group.ip().octets()[3]) + cells > 255) {
             return Err("cell must be below cells, and the cell groups must fit above the session group's last octet".into());
         }
@@ -225,7 +283,7 @@ impl Config {
             ("opportunity_hz", config.opportunity_hz),
             ("session_hz", config.session_hz),
         ] {
-            if value <= 0.0 {
+            if !value.is_finite() || value <= 0.0 {
                 return Err(format!("{name} must be positive"));
             }
         }
@@ -234,6 +292,11 @@ impl Config {
         }
         if config.input_hz < 0.0 || config.marker_hz < 0.0 || config.delete_hz < 0.0 {
             return Err("input_hz, marker_hz and delete_hz must not be negative".into());
+        }
+        if matches!(&config.mode, Mode::Session(s) if s.storage.is_some())
+            && (config.input_hz != 0.0 || config.marker_hz != 0.0 || config.delete_hz != 0.0)
+        {
+            return Err("durable voter runs require input_hz=0 marker_hz=0 delete_hz=0 (event and marker recovery are separate)".into());
         }
         Ok(config)
     }
@@ -528,18 +591,8 @@ pub fn run(args: &Args) -> Result<(), String> {
             .map(|file| BufWriter::with_capacity(1 << 20, file))
             .map_err(|e| format!("{}: {e}", path.display()))
     };
-    let socket = open_socket(&config)?;
-    let receive_socket = socket
-        .try_clone()
-        .map_err(|e| format!("socket clone: {e}"))?;
-    let mut wire = Wire {
-        socket,
-        group: SocketAddr::V4(config.group),
-        cell_group: cell_group(&config).map(SocketAddr::V4),
-        tx: open_log(format!("tx_{log_id}.csv"))?,
-        rx: open_log(format!("rx_{log_id}.csv"))?,
-        send_failures: 0,
-    };
+    let resuming =
+        matches!(&config.mode, Mode::Session(s) if matches!(s.storage, Some((_,Startup::Resume))));
     let start = Instant::now();
     let utc_base_us = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -549,7 +602,12 @@ pub fn run(args: &Args) -> Result<(), String> {
     // The schedule of HICD calls this device issues: the harness plays the person.
     let (mut join_at, mut leave_at, mut rejoin_at, mut close_at) = match &config.mode {
         Mode::Session(s) if s.succession.is_some() => (
-            Some(s.join_at_ns),
+            // A resume must not automatically undo a persisted leave or closed session.
+            if s.storage.is_some() {
+                None
+            } else {
+                Some(s.join_at_ns)
+            },
             s.leave_at_ns,
             s.rejoin_at_ns,
             s.close_at_ns,
@@ -559,7 +617,7 @@ pub fn run(args: &Args) -> Result<(), String> {
         Mode::Fixed { .. } => (None, None, None, None),
     };
     let mut indications: BTreeMap<&'static str, u64> = Default::default();
-    let session = match &config.mode {
+    let mut session = match &config.mode {
         Mode::Fixed { .. } => None,
         Mode::Session(s) => {
             let cfg = SessionConfig {
@@ -572,13 +630,68 @@ pub fn run(args: &Args) -> Result<(), String> {
                 catchup_window_ns: s.catchup_window_ns,
                 end_us: utc_base_us + (config.duration_ns / 1000) as i64,
             };
-            Some(if let Some(initial) = &s.succession {
+            Some(if let Some((dir, startup)) = &s.storage {
+                let now = if resuming { 1_000_000_000 } else { 0 };
+                let initial = s.succession.as_deref().unwrap();
+                let cells = config.cells as u8;
+                if s.objects {
+                    Session::shared_objects(cfg, utc_base_us, initial, now, dir, *startup, cells)
+                } else if s.replace {
+                    Session::rotating_succession(
+                        cfg,
+                        utc_base_us,
+                        initial,
+                        now,
+                        dir,
+                        *startup,
+                        cells,
+                    )
+                } else {
+                    Session::durable_succession(cfg, utc_base_us, initial, now, dir, *startup)
+                }
+                .map_err(|e| format!("authority storage {}: {e}", dir.display()))?
+            } else if let Some(initial) = &s.succession {
                 Session::with_succession(cfg, utc_base_us, initial, 0)
                     .map_err(|r| format!("invalid succession roster: {r}"))?
             } else {
                 Session::new(cfg, utc_base_us)
             })
         }
+    };
+    let first_state_sequence = match (&config.mode, session.as_mut()) {
+        // Allocate a fresh, nonoverlapping range for the process before any state.
+        (Mode::Session(s), Some(session)) if s.storage.is_some() => session
+            .reserve_state_sequences(
+                ((config.duration_ns as f64 / 1e9) * config.opportunity_hz).ceil() as i64,
+            )
+            .map_err(|e| format!("state sequence reservation: {e}"))?,
+        _ => 0,
+    };
+    // A restarted sender cannot reconstruct rolling charges. Hold the exclusive
+    // lock through one full ledger window before receiving or sending traffic.
+    if resuming {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    // A refused second opener must not truncate the running instance's logs.
+    let socket = open_socket(&config)?;
+    let receive_socket = socket
+        .try_clone()
+        .map_err(|e| format!("socket clone: {e}"))?;
+    let mut wire = Wire {
+        socket,
+        group: SocketAddr::V4(config.group),
+        cell_group: cell_group(&config).map(SocketAddr::V4),
+        tx: open_log(format!("tx_{log_id}.csv"))?,
+        rx: open_log(format!("rx_{log_id}.csv"))?,
+        send_failures: 0,
+    };
+    // Prioritize active voters and the writer. Standbys need only enough
+    // headroom for a presence report or an install acknowledgment.
+    let authority_headroom =
+        matches!(&config.mode, Mode::Session(s) if s.replace).then_some((12_000, 2_500));
+    let (mut marker_at, mut delete_at) = match &config.mode {
+        Mode::Session(s) => (s.marker_at, s.delete_at),
+        _ => (None, None),
     };
     let (fixed_index, uid) = match &config.mode {
         Mode::Fixed { id, .. } => (Some(*id), String::new()),
@@ -635,6 +748,8 @@ pub fn run(args: &Args) -> Result<(), String> {
             repair_share_bits: config.repair_share_bits,
             overhead_bytes: config.overhead_bytes,
             max_events_per_s: config.max_events_per_s,
+            first_state_sequence,
+            authority_headroom,
         },
         session,
     );
@@ -654,8 +769,13 @@ pub fn run(args: &Args) -> Result<(), String> {
     // The roster index the avatar and the placements carry: the newest one held.
     let mut index = fixed_index.unwrap_or(0);
 
+    let first_tick = if resuming {
+        start.elapsed().as_nanos() as u64
+    } else {
+        0
+    };
     loop {
-        let tick_ns = seconds_ns(transport.ticks() as f64 / config.opportunity_hz);
+        let tick_ns = first_tick + seconds_ns(transport.ticks() as f64 / config.opportunity_hz);
         let elapsed = start.elapsed().as_nanos() as u64;
         if tick_ns > elapsed {
             std::thread::sleep(Duration::from_nanos(tick_ns - elapsed));
@@ -679,7 +799,7 @@ pub fn run(args: &Args) -> Result<(), String> {
 
         // The calls a person would make, on schedule; the harness plays the leader too and
         // admits every candidate that asks.
-        let calls = transport.session_call(|s, out| -> Result<Vec<Refusal>, String> {
+        let calls = transport.session_call(|s, out| -> Result<Vec<String>, String> {
             if close_at.is_some_and(|at| now >= at) && s.is_leader() && !s.authority_pending() {
                 close_at = None;
                 s.close_session(now, out)
@@ -699,20 +819,51 @@ pub fn run(args: &Args) -> Result<(), String> {
                 s.request_join(now)
                     .map_err(|refusal| format!("request_join refused: {refusal}"))?;
             }
-            let mut refused = Vec::new();
+            let mut rows = Vec::new();
             for indication in s.take_indications() {
                 *indications.entry(indication.name()).or_default() += 1;
                 if let Indication::JoinRequest { candidate } = indication {
-                    refused.extend(s.admit_join(candidate, None, now, out).err());
+                    if let Err(refusal) = s.admit_join(candidate, None, now, out) {
+                        rows.push(format!("L,{now},admit_refused,{},0,0", refusal as i32));
+                    }
                 }
             }
-            Ok(refused)
+            // The one-shot durable marker requests (shared_objects=1).
+            if s.markers_ready() && s.pending_marker().is_none() {
+                if marker_at.is_some_and(|at| now >= at) {
+                    marker_at = None;
+                    let actor = s.index().unwrap();
+                    let point = cot_draft::authority::MarkerPoint {
+                        frame: 1,
+                        xyz_mm: [actor * 1000, (now / 1_000_000) as i32, 1600],
+                        style: 1,
+                    };
+                    match s.request_marker(point) {
+                        Ok(id) => rows.push(format!(
+                            "L,{now},marker_requested,{},{},0",
+                            id.owner, id.sequence
+                        )),
+                        Err(_) => s.refused_marker(),
+                    }
+                } else if delete_at.is_some_and(|at| now >= at) {
+                    if let Some(item) = s.live_markers().first() {
+                        s.request_tombstone(*item)
+                            .map_err(|e| format!("tombstone refused: {e}"))?;
+                        delete_at = None;
+                    }
+                }
+            }
+            Ok(rows)
         });
-        for refusal in calls.transpose()?.unwrap_or_default() {
-            writeln!(wire.tx, "L,{now},admit_refused,{},0,0", refusal as i32).map_err(io)?;
+        for row in calls.transpose()?.unwrap_or_default() {
+            writeln!(wire.tx, "{row}").map_err(io)?;
         }
 
         let ready = transport.begin(now);
+        if let Some(error) = transport.session().and_then(|s| s.storage_error()) {
+            stop.store(true, Ordering::Relaxed);
+            return Err(format!("authority storage failure: {error}"));
+        }
         wire.put(&mut transport).map_err(io)?;
         index = transport.index().unwrap_or(index);
         transport.set_avatar(avatar(now, index));

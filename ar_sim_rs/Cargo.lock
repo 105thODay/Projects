@@ -42,6 +42,7 @@ version = "0.1.0"
 dependencies = [
  "cot_codec",
  "cot_draft",
+ "crc32fast",
  "serde_json",
 ]
 
